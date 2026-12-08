@@ -132,7 +132,7 @@ interface SplitestContextType {
     notes?: string;
   }) => Promise<void>;
   addComment: (expenseId: string, content: string, authorName?: string) => Promise<void>;
-  createGroup: (name: string, category: string, icon: string, memberNames: string[]) => Promise<void>;
+  createGroup: (name: string, category: string, icon: string, memberNames: string[], defaultCurrency?: string) => Promise<void>;
   joinGroup: (groupId: string, role?: 'owner' | 'editor' | 'viewer') => Promise<{ success: boolean; message: string; group?: Group }>;
   updateGroup: (groupId: string, updates: Partial<Group>) => Promise<void>;
   deleteGroup: (groupId: string) => Promise<{ success: boolean; message: string }>;
@@ -188,6 +188,16 @@ const STORAGE_THEME_KEY = 'splitest_theme_preference';
 const STORAGE_FRIENDS_KEY = 'splitest_local_friends';
 const STORAGE_NOTIFICATIONS_KEY = 'splitest_local_notifications';
 const STORAGE_MUTED_GROUPS_KEY = 'splitest_local_muted_groups';
+const LEGACY_CURRENCY_CUTOFF_MS = Date.parse('2026-12-08T19:00:00.000Z');
+
+function isLegacyUsdRecord(timestamp?: string, currencyCode?: string): boolean {
+  const code = (currencyCode || 'USD').trim().toUpperCase();
+  if (code !== 'USD') return false;
+  if (!timestamp) return true;
+  const parsed = Date.parse(timestamp);
+  if (Number.isNaN(parsed)) return true;
+  return parsed < LEGACY_CURRENCY_CUTOFF_MS;
+}
 
 const initialProfile: UserProfile = {
   id: '',
@@ -347,7 +357,11 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       if (stored) {
         const parsed = JSON.parse(stored);
         if (Array.isArray(parsed) && !parsed.some((e: Expense) => e.id === 'exp-villa-deposit')) {
-          return parsed;
+          return parsed.map((e: Expense) =>
+            isLegacyUsdRecord(e.createdAt || e.date, e.currencyCode)
+              ? { ...e, currencyCode: 'BDT' }
+              : e
+          );
         }
       }
     } catch {
@@ -363,7 +377,11 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       if (stored) {
         const parsed = JSON.parse(stored);
         if (Array.isArray(parsed) && !parsed.some((s: Settlement) => s.id === 'settle-1')) {
-          return parsed;
+          return parsed.map((s: Settlement) =>
+            isLegacyUsdRecord(s.createdAt, s.currencyCode)
+              ? { ...s, currencyCode: 'BDT' }
+              : s
+          );
         }
       }
     } catch {
@@ -1057,12 +1075,21 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
                 })
               : undefined;
 
+          const rawExpCurrency = (
+            exp.currency_code ||
+            builtGroups.find((g) => g.id === exp.group_id)?.defaultCurrency ||
+            'BDT'
+          ).toUpperCase();
+          const normalizedExpCurrency = isLegacyUsdRecord(exp.created_at || exp.date, rawExpCurrency)
+            ? 'BDT'
+            : rawExpCurrency;
+
           return {
             id: exp.id,
             groupId: exp.group_id,
             description: exp.description,
             amount: Number(exp.amount),
-            currencyCode: exp.currency_code || 'USD',
+            currencyCode: normalizedExpCurrency,
             exchangeRateToGroup: Number(exp.exchange_rate_to_group) || 1.0,
             category: exp.category,
             paidByEmail: exp.paid_by_email,
@@ -1126,6 +1153,15 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
           const isRecipientCurrent = Boolean(
             userEmail && set.recipient_email && set.recipient_email.trim().toLowerCase() === userEmail
           );
+          const rawSettleCurrency = (
+            set.currency_code ||
+            builtGroups.find((g) => g.id === set.group_id)?.defaultCurrency ||
+            'BDT'
+          ).toUpperCase();
+          const normalizedSettleCurrency = isLegacyUsdRecord(set.created_at, rawSettleCurrency)
+            ? 'BDT'
+            : rawSettleCurrency;
+
           return {
             id: set.id,
             groupId: set.group_id,
@@ -1138,12 +1174,25 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
               ? (effectiveProfile.fullName || recipientProfile.name)
               : recipientProfile.name,
             amount: Number(set.amount),
-            currencyCode: set.currency_code || 'USD',
+            currencyCode: normalizedSettleCurrency,
             method: set.method,
             notes: set.notes,
             createdAt: set.created_at,
           };
         });
+
+      const legacyExpenseIds = (expensesRes.data || [])
+        .filter((exp) => exp.group_id !== 'group-bali-retreat' && isLegacyUsdRecord(exp.created_at || exp.date, exp.currency_code))
+        .map((exp) => exp.id);
+      const legacySettlementIds = (settlementsRes.data || [])
+        .filter((set) => set.group_id !== 'group-bali-retreat' && isLegacyUsdRecord(set.created_at, set.currency_code))
+        .map((set) => set.id);
+      if (legacyExpenseIds.length > 0) {
+        void client.from('expenses').update({ currency_code: 'BDT' }).in('id', legacyExpenseIds);
+      }
+      if (legacySettlementIds.length > 0) {
+        void client.from('settlements').update({ currency_code: 'BDT' }).in('id', legacySettlementIds);
+      }
 
       const builtChatMessages: GroupChatMessage[] = (chatRes.data || [])
         .filter((c) => c.group_id !== 'group-bali-retreat')
@@ -2245,10 +2294,17 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
   );
 
   const createGroup = useCallback(
-    async (name: string, category: string, icon: string, memberNames: string[]) => {
+    async (
+      name: string,
+      category: string,
+      icon: string,
+      memberNames: string[],
+      defaultCurrency?: string
+    ) => {
       const newGroupId = `group-${Date.now()}`;
       const nowIso = new Date().toISOString();
       const currentUserName = userProfile.fullName || userProfile.username || 'User';
+      const resolvedCurrency = (defaultCurrency || userProfile.defaultCurrency || 'BDT').toUpperCase();
 
       const memberList = Array.from(new Set([currentUserName, ...memberNames.filter(Boolean)]));
       const newGroup: Group = {
@@ -2257,7 +2313,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
         icon: icon || 'Users',
         category,
         description: 'Shared group ledger',
-        defaultCurrency: 'USD',
+        defaultCurrency: resolvedCurrency,
         simplifyDebts: true,
         userRole: 'owner',
         createdAt: nowIso,

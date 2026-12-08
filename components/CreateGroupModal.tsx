@@ -28,7 +28,7 @@ export function CreateGroupModal() {
       .map((name) => name.trim())
       .filter((name) => name.length > 0);
 
-    await createGroup(groupName.trim(), category, 'Users', parsedMembers);
+    await createGroup(groupName.trim(), category, 'Users', parsedMembers, currency);
     showToast(`Created group "${groupName.trim()}"`);
     setGroupName('');
     setMembersInput('');
