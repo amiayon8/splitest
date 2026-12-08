@@ -108,6 +108,7 @@ create table if not exists expenses (
   currency_code varchar(3) not null default 'USD',
   exchange_rate_to_group numeric(12,6) not null default 1.0,
   paid_by_email text not null references profiles(email) on update cascade on delete cascade,
+  payers jsonb not null default '[]'::jsonb,
   split_method text not null default 'equal',
   date text not null,
   has_receipt boolean not null default false,

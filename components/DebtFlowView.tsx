@@ -2,11 +2,13 @@
 
 import React, { useState, useMemo } from 'react';
 import { useSplitest } from '@/lib/store';
-import { formatCurrency } from '@/lib/currency';
+import { formatAmountWithCode, formatMultiCurrencyBalances, getNonZeroCurrencyEntries } from '@/lib/currency';
+import { MultiCurrencyAmount } from '@/components/MultiCurrencyAmount';
 import {
-  calculateMemberBalances,
-  calculateSimplifiedDebts,
-  calculateDirectDebts,
+  calculateMemberBalancesByCurrency,
+  calculateSimplifiedDebtsByCurrency,
+  calculateDirectDebtsByCurrency,
+  getMemberPaidAndOwedByCurrency,
   getCurrentUserMemberName,
   isMemberCurrentUser,
 } from '@/lib/split-calculator';
@@ -77,16 +79,16 @@ export function DebtFlowView() {
     return currentGroup.members.map((m) => m.name);
   }, [currentGroup]);
 
-  const memberBalances = useMemo(() => {
-    return calculateMemberBalances(memberNames, groupExpenses, groupSettlements);
-  }, [memberNames, groupExpenses, groupSettlements]);
+  const balancesByCurrency = useMemo(() => {
+    return calculateMemberBalancesByCurrency(memberNames, groupExpenses, groupSettlements, groupCurrency);
+  }, [memberNames, groupExpenses, groupSettlements, groupCurrency]);
 
   const allDebts = useMemo(() => {
     if (calculationMode === 'simplified') {
-      return calculateSimplifiedDebts(memberBalances);
+      return calculateSimplifiedDebtsByCurrency(memberNames, groupExpenses, groupSettlements, groupCurrency);
     }
-    return calculateDirectDebts(groupExpenses, groupSettlements);
-  }, [calculationMode, memberBalances, groupExpenses, groupSettlements]);
+    return calculateDirectDebtsByCurrency(groupExpenses, groupSettlements, groupCurrency);
+  }, [calculationMode, memberNames, groupExpenses, groupSettlements, groupCurrency]);
 
   const currentMemberName = useMemo(() => {
     return getCurrentUserMemberName(currentGroup, userProfile);
@@ -127,34 +129,61 @@ export function DebtFlowView() {
     return map;
   }, [currentGroup]);
 
-  const totalOutstanding = useMemo(() => {
-    return allDebts.reduce((sum, d) => sum + d.amount, 0);
-  }, [allDebts]);
+  const totalOutstandingByCurrency = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const d of allDebts) {
+      const code = (d.currencyCode || groupCurrency).toUpperCase();
+      map[code] = Math.round(((map[code] || 0) + d.amount) * 100) / 100;
+    }
+    return map;
+  }, [allDebts, groupCurrency]);
 
-  const totalUserOwes = useMemo(() => {
-    return allDebts
-      .filter((d) => isMemberCurrentUser(d.debtor, currentGroup, userProfile))
-      .reduce((sum, d) => sum + d.amount, 0);
-  }, [allDebts, currentGroup, userProfile]);
+  const totalUserOwesByCurrency = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const d of allDebts) {
+      if (isMemberCurrentUser(d.debtor, currentGroup, userProfile)) {
+        const code = (d.currencyCode || groupCurrency).toUpperCase();
+        map[code] = Math.round(((map[code] || 0) + d.amount) * 100) / 100;
+      }
+    }
+    return map;
+  }, [allDebts, currentGroup, userProfile, groupCurrency]);
 
-  const totalUserIsOwed = useMemo(() => {
-    return allDebts
-      .filter((d) => isMemberCurrentUser(d.creditor, currentGroup, userProfile))
-      .reduce((sum, d) => sum + d.amount, 0);
-  }, [allDebts, currentGroup, userProfile]);
+  const totalUserIsOwedByCurrency = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const d of allDebts) {
+      if (isMemberCurrentUser(d.creditor, currentGroup, userProfile)) {
+        const code = (d.currencyCode || groupCurrency).toUpperCase();
+        map[code] = Math.round(((map[code] || 0) + d.amount) * 100) / 100;
+      }
+    }
+    return map;
+  }, [allDebts, currentGroup, userProfile, groupCurrency]);
 
   const sortedMemberSummaries = useMemo(() => {
-    return Object.values(memberBalances).sort((a, b) => b.netBalance - a.netBalance);
-  }, [memberBalances]);
+    const uniqueNames = Array.from(new Set(memberNames));
+    return uniqueNames
+      .map((name) => {
+        const data = getMemberPaidAndOwedByCurrency(balancesByCurrency, name);
+        const totalMagnitude = Object.values(data.netBalance).reduce((s, v) => s + v, 0);
+        return {
+          memberName: name,
+          ...data,
+          sortScore: totalMagnitude,
+        };
+      })
+      .sort((a, b) => b.sortScore - a.sortScore);
+  }, [memberNames, balancesByCurrency]);
 
-  const handleSettleDebt = (debtor: string, creditor: string, amount: number) => {
-    setSettlePrefill({ recipient: creditor, amount });
+  const handleSettleDebt = (debtor: string, creditor: string, amount: number, currencyCode?: string) => {
+    setSettlePrefill({ recipient: creditor, amount, currencyCode: currencyCode || groupCurrency });
     setIsSettleModalOpen(true);
   };
 
-  const handleRemindDebt = (debtor: string, amount: number) => {
-    const key = `${debtor}-${amount}`;
-    const reminderText = `Payment Reminder: ${debtor} owes ${formatCurrency(amount, groupCurrency)} in ${currentGroup?.name || 'the group'}. Please settle when convenient.`;
+  const handleRemindDebt = (debtor: string, amount: number, currencyCode?: string) => {
+    const code = currencyCode || groupCurrency;
+    const key = `${debtor}-${amount}-${code}`;
+    const reminderText = `Payment Reminder: ${debtor} owes ${formatAmountWithCode(amount, code)} in ${currentGroup?.name || 'the group'}. Please settle when convenient.`;
     void sendChatMessage({
       groupId: currentGroup.id,
       content: reminderText,
@@ -173,10 +202,10 @@ export function DebtFlowView() {
       `Debt Flow Summary for ${currentGroup?.name || 'Group'}:`,
       ...allDebts.map(
         (d, index) =>
-          `${index + 1}. ${d.debtor} gives ${formatCurrency(d.amount, groupCurrency)} to ${d.creditor}`
+          `${index + 1}. ${d.debtor} gives ${formatAmountWithCode(d.amount, d.currencyCode || groupCurrency)} to ${d.creditor}`
       ),
       '',
-      `Total ledger balance: ${formatCurrency(totalOutstanding, groupCurrency)}`,
+      `Total ledger balance: ${formatMultiCurrencyBalances(totalOutstandingByCurrency, { signed: false, emptyText: 'Settled' })}`,
       `Generated via Splitest`,
     ];
 
@@ -270,8 +299,13 @@ export function DebtFlowView() {
               Total In Flow
             </span>
             <div className="mt-2">
-              <span className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-slate-100 tabular-nums tracking-tight">
-                {formatCurrency(totalOutstanding, groupCurrency)}
+              <span className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-slate-100 tabular-nums tracking-tight">
+                <MultiCurrencyAmount
+                  balances={totalOutstandingByCurrency}
+                  signed={false}
+                  emptyText={formatAmountWithCode(0, groupCurrency)}
+                  colorMode="inherit"
+                />
               </span>
             </div>
             <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
@@ -284,12 +318,17 @@ export function DebtFlowView() {
               You Need To Pay
             </span>
             <div className="mt-2">
-              <span className="text-2xl sm:text-3xl font-extrabold text-[#9F1239] dark:text-[#FECDD3] tabular-nums tracking-tight">
-                {formatCurrency(totalUserOwes, groupCurrency)}
+              <span className="text-xl sm:text-2xl font-extrabold text-[#9F1239] dark:text-[#FECDD3] tabular-nums tracking-tight">
+                <MultiCurrencyAmount
+                  balances={totalUserOwesByCurrency}
+                  signed={false}
+                  emptyText={formatAmountWithCode(0, groupCurrency)}
+                  colorMode="inherit"
+                />
               </span>
             </div>
             <p className="text-xs text-[#9F1239]/80 dark:text-[#FECDD3]/80 mt-1">
-              {totalUserOwes > 0 ? 'Your direct pending transfers' : 'You have no payments due'}
+              {getNonZeroCurrencyEntries(totalUserOwesByCurrency).length > 0 ? 'Your direct pending transfers' : 'You have no payments due'}
             </p>
           </div>
 
@@ -298,12 +337,17 @@ export function DebtFlowView() {
               You Will Receive
             </span>
             <div className="mt-2">
-              <span className="text-2xl sm:text-3xl font-extrabold text-[#065F46] dark:text-[#A7F3D0] tabular-nums tracking-tight">
-                {formatCurrency(totalUserIsOwed, groupCurrency)}
+              <span className="text-xl sm:text-2xl font-extrabold text-[#065F46] dark:text-[#A7F3D0] tabular-nums tracking-tight">
+                <MultiCurrencyAmount
+                  balances={totalUserIsOwedByCurrency}
+                  signed={false}
+                  emptyText={formatAmountWithCode(0, groupCurrency)}
+                  colorMode="inherit"
+                />
               </span>
             </div>
             <p className="text-xs text-[#065F46]/80 dark:text-[#A7F3D0]/80 mt-1">
-              {totalUserIsOwed > 0 ? 'Pending reimbursements to you' : 'No incoming transfers pending'}
+              {getNonZeroCurrencyEntries(totalUserIsOwedByCurrency).length > 0 ? 'Pending reimbursements to you' : 'No incoming transfers pending'}
             </p>
           </div>
         </div>
@@ -438,7 +482,7 @@ export function DebtFlowView() {
                       <ArrowRight className="w-4 h-4 text-[#059669] dark:text-[#10B981] shrink-0" />
                       <div className="text-center sm:text-left">
                         <span className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-slate-100 tabular-nums block">
-                          {formatCurrency(item.amount, groupCurrency)}
+                          {formatAmountWithCode(item.amount, item.currencyCode || groupCurrency)}
                         </span>
                         <span className="text-[10px] font-medium text-slate-400 dark:text-slate-500 uppercase tracking-wider block">
                           Transfer Amount
@@ -481,7 +525,7 @@ export function DebtFlowView() {
                     {isYouDebtor && (
                       <button
                         type="button"
-                        onClick={() => handleSettleDebt(item.debtor, item.creditor, item.amount)}
+                        onClick={() => handleSettleDebt(item.debtor, item.creditor, item.amount, item.currencyCode)}
                         className="h-9 px-4 rounded-full bg-[#059669] hover:bg-[#047857] text-white text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all"
                       >
                         <Handshake className="w-3.5 h-3.5" />
@@ -492,7 +536,7 @@ export function DebtFlowView() {
                     {isYouCreditor && (
                       <button
                         type="button"
-                        onClick={() => handleRemindDebt(item.debtor, item.amount)}
+                        onClick={() => handleRemindDebt(item.debtor, item.amount, item.currencyCode)}
                         disabled={isReminded}
                         className={`h-9 px-3.5 rounded-full border text-xs font-semibold flex items-center gap-1.5 transition-all ${
                           isReminded
@@ -508,7 +552,7 @@ export function DebtFlowView() {
                     {!isYouDebtor && !isYouCreditor && !isViewOnly && (
                       <button
                         type="button"
-                        onClick={() => handleSettleDebt(item.debtor, item.creditor, item.amount)}
+                        onClick={() => handleSettleDebt(item.debtor, item.creditor, item.amount, item.currencyCode)}
                         className="h-9 px-3.5 rounded-full bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition-all"
                       >
                         <Handshake className="w-3.5 h-3.5" />
@@ -541,8 +585,9 @@ export function DebtFlowView() {
             {sortedMemberSummaries.map((summary) => {
               const isCurrentUser = isMemberCurrentUser(summary.memberName, currentGroup, userProfile);
               const avatar = memberAvatarMap.get(summary.memberName.toLowerCase()) || '';
-              const isCreditor = summary.netBalance > 0.01;
-              const isDebtor = summary.netBalance < -0.01;
+              const netEntries = getNonZeroCurrencyEntries(summary.netBalance);
+              const singleCreditor = netEntries.length === 1 && netEntries[0].amount > 0;
+              const singleDebtor = netEntries.length === 1 && netEntries[0].amount < 0;
 
               return (
                 <div
@@ -573,29 +618,22 @@ export function DebtFlowView() {
                         )}
                       </div>
                       <span className="text-[11px] text-slate-400 dark:text-slate-500 block">
-                        Paid: {formatCurrency(summary.totalPaid, groupCurrency)} • Share: {formatCurrency(summary.totalOwed, groupCurrency)}
+                        Paid: {formatMultiCurrencyBalances(summary.totalPaid, { signed: false, emptyText: '0' })} • Share: {formatMultiCurrencyBalances(summary.totalOwed, { signed: false, emptyText: '0' })}
                       </span>
                     </div>
                   </div>
 
                   <div className="text-right shrink-0">
-                    <span
-                      className={`font-extrabold tabular-nums block ${
-                        isCreditor
-                          ? 'text-[#059669] dark:text-[#10B981]'
-                          : isDebtor
-                          ? 'text-[#E11D48] dark:text-[#FB7185]'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {isCreditor
-                        ? `+${formatCurrency(summary.netBalance, groupCurrency)}`
-                        : isDebtor
-                        ? `-${formatCurrency(Math.abs(summary.netBalance), groupCurrency)}`
-                        : 'Settled'}
+                    <span className="font-extrabold tabular-nums block text-slate-600 dark:text-slate-300">
+                      <MultiCurrencyAmount
+                        balances={summary.netBalance}
+                        signed={true}
+                        emptyText="Settled"
+                        colorMode="sign"
+                      />
                     </span>
                     <span className="text-[10px] font-semibold text-slate-400 dark:text-slate-500 uppercase tracking-wider block">
-                      {isCreditor ? 'Gets Back' : isDebtor ? 'Owes Total' : 'Balanced'}
+                      {netEntries.length === 0 ? 'Balanced' : singleCreditor ? 'Gets Back' : singleDebtor ? 'Owes Total' : 'Multi-currency'}
                     </span>
                   </div>
                 </div>

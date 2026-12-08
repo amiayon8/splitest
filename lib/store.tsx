@@ -5,6 +5,7 @@ import {
   Group,
   GroupMember,
   Expense,
+  ExpensePayer,
   Settlement,
   ActivityFeedItem,
   UserProfile,
@@ -16,7 +17,7 @@ import {
 } from '@/types';
 import { getSupabaseClient, saveSupabaseConfig } from '@/lib/supabase';
 import { findUserByUsername, fetchUserProfileFromDatabase, validateUsernameFormat } from '@/lib/users-directory';
-import { formatCurrency } from '@/lib/currency';
+import { formatCurrency, formatAmountWithCode } from '@/lib/currency';
 import {
   cacheItems,
   getCachedItems,
@@ -81,8 +82,8 @@ interface SplitestContextType {
   setActiveCurrency: (currency: string) => void;
   segment: 'groups' | 'friends';
   setSegment: (seg: 'groups' | 'friends') => void;
-  settlePrefill: { recipient: string; amount: number } | null;
-  setSettlePrefill: (prefill: { recipient: string; amount: number } | null) => void;
+  settlePrefill: { recipient: string; amount: number; currencyCode?: string } | null;
+  setSettlePrefill: (prefill: { recipient: string; amount: number; currencyCode?: string } | null) => void;
   isNewGroupModalOpen: boolean;
   setIsNewGroupModalOpen: (open: boolean) => void;
   toastMessage: string | null;
@@ -98,6 +99,7 @@ interface SplitestContextType {
     exchangeRateToGroup?: number;
     category: Expense['category'];
     paidByName: string;
+    payers?: { memberName: string; paidAmount: number }[];
     splitMethod: Expense['splitMethod'];
     date: string;
     hasReceipt: boolean;
@@ -109,8 +111,10 @@ interface SplitestContextType {
     expenseData: {
       description: string;
       amount: number;
+      currencyCode?: string;
       category: Expense['category'];
       paidByName: string;
+      payers?: { memberName: string; paidAmount: number }[];
       splitMethod: Expense['splitMethod'];
       hasReceipt: boolean;
       splits: { memberName: string; shareAmount: number; percentage?: number; shares?: number }[];
@@ -123,6 +127,7 @@ interface SplitestContextType {
     payerName: string;
     recipientName: string;
     amount: number;
+    currencyCode?: string;
     method: string;
     notes?: string;
   }) => Promise<void>;
@@ -405,7 +410,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
     return [];
   });
   const [segment, setSegment] = useState<'groups' | 'friends'>('groups');
-  const [settlePrefill, setSettlePrefill] = useState<{ recipient: string; amount: number } | null>(null);
+  const [settlePrefill, setSettlePrefill] = useState<{ recipient: string; amount: number; currencyCode?: string } | null>(null);
   const [isNewGroupModalOpen, setIsNewGroupModalOpen] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -510,7 +515,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
         switch (mutation.type) {
           case 'create_expense': {
             const exp = mutation.payload as unknown as Expense;
-            const { error: expError } = await client.from('expenses').upsert({
+            const basePayload = {
               id: exp.id,
               group_id: exp.groupId,
               description: exp.description,
@@ -523,7 +528,15 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
               date: exp.date,
               has_receipt: exp.hasReceipt,
               created_at: exp.createdAt,
+            };
+            let { error: expError } = await client.from('expenses').upsert({
+              ...basePayload,
+              payers: exp.payers || [],
             });
+            if (expError) {
+              const retry = await client.from('expenses').upsert(basePayload);
+              expError = retry.error;
+            }
             if (expError) return false;
 
             if (exp.splits && exp.splits.length > 0) {
@@ -541,17 +554,26 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
           }
           case 'update_expense': {
             const exp = mutation.payload as unknown as Expense;
-            const { error: expError } = await client
+            const baseUpdate = {
+              description: exp.description,
+              amount: exp.amount,
+              currency_code: exp.currencyCode || 'USD',
+              category: exp.category,
+              paid_by_email: exp.paidByEmail,
+              split_method: exp.splitMethod,
+              has_receipt: exp.hasReceipt,
+            };
+            let { error: expError } = await client
               .from('expenses')
               .update({
-                description: exp.description,
-                amount: exp.amount,
-                category: exp.category,
-                paid_by_email: exp.paidByEmail,
-                split_method: exp.splitMethod,
-                has_receipt: exp.hasReceipt,
+                ...baseUpdate,
+                payers: exp.payers || [],
               })
               .eq('id', exp.id);
+            if (expError) {
+              const retry = await client.from('expenses').update(baseUpdate).eq('id', exp.id);
+              expError = retry.error;
+            }
             if (expError) return false;
 
             await client.from('expense_splits').delete().eq('expense_id', exp.id);
@@ -1017,6 +1039,24 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
             ? (effectiveProfile.fullName || payerProfile.name)
             : payerProfile.name;
 
+          const rawPayers = Array.isArray(exp.payers) ? exp.payers : [];
+          const builtPayers: ExpensePayer[] | undefined =
+            rawPayers.length > 0
+              ? rawPayers.map((p: { memberEmail?: string; memberName?: string; paidAmount?: number }) => {
+                  const pEmail = (p.memberEmail || '').trim().toLowerCase();
+                  const pProfile = pEmail ? resolveProfile(pEmail) : null;
+                  const isPCurrent = Boolean(userEmail && pEmail && pEmail === userEmail);
+                  const resolvedName = isPCurrent
+                    ? (effectiveProfile.fullName || pProfile?.name || p.memberName || 'User')
+                    : (pProfile?.name || p.memberName || 'Member');
+                  return {
+                    memberEmail: pEmail,
+                    memberName: resolvedName,
+                    paidAmount: Number(p.paidAmount || 0),
+                  };
+                })
+              : undefined;
+
           return {
             id: exp.id,
             groupId: exp.group_id,
@@ -1026,7 +1066,11 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
             exchangeRateToGroup: Number(exp.exchange_rate_to_group) || 1.0,
             category: exp.category,
             paidByEmail: exp.paid_by_email,
-            paidByName: resolvedPayerName,
+            paidByName:
+              builtPayers && builtPayers.length > 1
+                ? builtPayers.map((p) => p.memberName).join(', ')
+                : resolvedPayerName,
+            payers: builtPayers,
             splitMethod: exp.split_method || 'equal',
             date: exp.date,
             hasReceipt: exp.has_receipt,
@@ -1542,6 +1586,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       exchangeRateToGroup?: number;
       category: Expense['category'];
       paidByName: string;
+      payers?: { memberName: string; paidAmount: number }[];
       splitMethod: Expense['splitMethod'];
       date: string;
       hasReceipt: boolean;
@@ -1551,32 +1596,76 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       const nowIso = new Date().toISOString();
 
       const currentUserName = userProfile.fullName || userProfile.username || 'User';
-      const resolvedPaidByName =
-        !expenseData.paidByName || expenseData.paidByName === 'You'
-          ? currentUserName
-          : expenseData.paidByName;
-
       const targetGroup = groups.find((g) => g.id === expenseData.groupId);
-      const groupCurrency = targetGroup?.defaultCurrency || 'USD';
+      const expenseCurrency = (expenseData.currencyCode || targetGroup?.defaultCurrency || 'USD').toUpperCase();
+
+      const resolvedPayers: ExpensePayer[] =
+        expenseData.payers && expenseData.payers.length > 0
+          ? expenseData.payers
+              .filter((p) => Number(p.paidAmount) > 0)
+              .map((p) => {
+                const pName = !p.memberName || p.memberName === 'You' ? currentUserName : p.memberName;
+                const pMember = targetGroup?.members.find(
+                  (m) => m.name === pName || m.email === pName
+                );
+                const pEmail = (
+                  pMember?.email ||
+                  (pName.includes('@') ? pName : userProfile.email) ||
+                  ''
+                )
+                  .trim()
+                  .toLowerCase();
+                return {
+                  memberEmail: pEmail,
+                  memberName: pName,
+                  paidAmount: Number(p.paidAmount),
+                };
+              })
+          : [];
+
+      const resolvedPaidByName =
+        resolvedPayers.length > 1
+          ? resolvedPayers.map((p) => p.memberName).join(', ')
+          : resolvedPayers.length === 1
+            ? resolvedPayers[0].memberName
+            : !expenseData.paidByName || expenseData.paidByName === 'You'
+              ? currentUserName
+              : expenseData.paidByName;
+
+      const primaryPayerName =
+        resolvedPayers.length > 0 ? resolvedPayers[0].memberName : resolvedPaidByName;
       const payerMember = targetGroup?.members.find(
-        (m) => m.name === resolvedPaidByName || m.email === resolvedPaidByName
+        (m) => m.name === primaryPayerName || m.email === primaryPayerName
       );
       const resolvedPaidByEmail = (
+        resolvedPayers[0]?.memberEmail ||
         payerMember?.email ||
-        (resolvedPaidByName.includes('@') ? resolvedPaidByName : userProfile.email) ||
+        (primaryPayerName.includes('@') ? primaryPayerName : userProfile.email) ||
         ''
       ).trim().toLowerCase();
+
+      const finalPayers: ExpensePayer[] =
+        resolvedPayers.length > 0
+          ? resolvedPayers
+          : [
+              {
+                memberEmail: resolvedPaidByEmail,
+                memberName: resolvedPaidByName,
+                paidAmount: Number(expenseData.amount),
+              },
+            ];
 
       const newExpense: Expense = {
         id: newId,
         groupId: expenseData.groupId,
         description: expenseData.description,
         amount: Number(expenseData.amount),
-        currencyCode: groupCurrency,
+        currencyCode: expenseCurrency,
         exchangeRateToGroup: 1.0,
         category: expenseData.category,
         paidByEmail: resolvedPaidByEmail,
         paidByName: resolvedPaidByName,
+        payers: finalPayers,
         splitMethod: expenseData.splitMethod,
         date: expenseData.date,
         hasReceipt: expenseData.hasReceipt,
@@ -1611,7 +1700,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
         id: `act-${Date.now()}`,
         type: 'expense_created',
         title: `${resolvedPaidByName} added ${expenseData.description}`,
-        subtitle: `Just now • ${formatCurrency(Number(expenseData.amount), groupCurrency)}`,
+        subtitle: `Just now • ${formatAmountWithCode(Number(expenseData.amount), expenseCurrency)}`,
         timestamp: nowIso,
         iconName: 'receipt',
         iconColorClass: 'text-primary',
@@ -1629,7 +1718,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       pushNotification({
         type: 'expense',
         title: `New Expense: ${newExpense.description}`,
-        body: `${resolvedPaidByName} added ${formatCurrency(newExpense.amount, groupCurrency)} in ${targetGroup?.name || 'group'}`,
+        body: `${resolvedPaidByName} added ${formatAmountWithCode(newExpense.amount, expenseCurrency)} in ${targetGroup?.name || 'group'}`,
         groupId: newExpense.groupId,
         expenseId: newId,
         actorEmail: newExpense.paidByEmail,
@@ -1639,7 +1728,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       const client = getSupabaseClient();
       if (client && isOnline) {
         try {
-          const { error: expError } = await client.from('expenses').upsert({
+          const basePayload = {
             id: newExpense.id,
             group_id: newExpense.groupId,
             description: newExpense.description,
@@ -1652,7 +1741,15 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
             date: newExpense.date,
             has_receipt: newExpense.hasReceipt,
             created_at: newExpense.createdAt,
+          };
+          let { error: expError } = await client.from('expenses').upsert({
+            ...basePayload,
+            payers: newExpense.payers || [],
           });
+          if (expError) {
+            const retry = await client.from('expenses').upsert(basePayload);
+            expError = retry.error;
+          }
 
           if (!expError) {
             const splitsToInsert = newExpense.splits.map((s) => ({
@@ -1743,8 +1840,10 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       expenseData: {
         description: string;
         amount: number;
+        currencyCode?: string;
         category: Expense['category'];
         paidByName: string;
+        payers?: { memberName: string; paidAmount: number }[];
         splitMethod: Expense['splitMethod'];
         hasReceipt: boolean;
         splits: { memberName: string; shareAmount: number; percentage?: number; shares?: number }[];
@@ -1754,33 +1853,82 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       if (!existing) return;
 
       const targetGroup = groups.find((g) => g.id === existing.groupId);
-      const groupCurrency = targetGroup?.defaultCurrency || existing.currencyCode || 'USD';
+      const expenseCurrency = (
+        expenseData.currencyCode ||
+        existing.currencyCode ||
+        targetGroup?.defaultCurrency ||
+        'USD'
+      ).toUpperCase();
 
       const currentUserName = userProfile.fullName || userProfile.username || 'User';
-      const resolvedPaidByName =
-        !expenseData.paidByName || expenseData.paidByName === 'You'
-          ? currentUserName
-          : expenseData.paidByName;
 
+      const resolvedPayers: ExpensePayer[] =
+        expenseData.payers && expenseData.payers.length > 0
+          ? expenseData.payers
+              .filter((p) => Number(p.paidAmount) > 0)
+              .map((p) => {
+                const pName = !p.memberName || p.memberName === 'You' ? currentUserName : p.memberName;
+                const pMember = targetGroup?.members.find(
+                  (m) => m.name === pName || m.email === pName
+                );
+                const pEmail = (
+                  pMember?.email ||
+                  (pName.includes('@') ? pName : userProfile.email) ||
+                  ''
+                )
+                  .trim()
+                  .toLowerCase();
+                return {
+                  memberEmail: pEmail,
+                  memberName: pName,
+                  paidAmount: Number(p.paidAmount),
+                };
+              })
+          : [];
+
+      const resolvedPaidByName =
+        resolvedPayers.length > 1
+          ? resolvedPayers.map((p) => p.memberName).join(', ')
+          : resolvedPayers.length === 1
+            ? resolvedPayers[0].memberName
+            : !expenseData.paidByName || expenseData.paidByName === 'You'
+              ? currentUserName
+              : expenseData.paidByName;
+
+      const primaryPayerName =
+        resolvedPayers.length > 0 ? resolvedPayers[0].memberName : resolvedPaidByName;
       const paidMember = targetGroup?.members.find(
-        (m) => m.name === resolvedPaidByName || m.email === resolvedPaidByName
+        (m) => m.name === primaryPayerName || m.email === primaryPayerName
       );
       const resolvedPaidByEmail = (
+        resolvedPayers[0]?.memberEmail ||
         paidMember?.email ||
-        (resolvedPaidByName.includes('@') ? resolvedPaidByName : userProfile.email) ||
+        (primaryPayerName.includes('@') ? primaryPayerName : userProfile.email) ||
         existing.paidByEmail ||
         ''
       ).trim().toLowerCase();
+
+      const finalPayers: ExpensePayer[] =
+        resolvedPayers.length > 0
+          ? resolvedPayers
+          : [
+              {
+                memberEmail: resolvedPaidByEmail,
+                memberName: resolvedPaidByName,
+                paidAmount: Number(expenseData.amount),
+              },
+            ];
 
       const updatedExpense: Expense = {
         ...existing,
         description: expenseData.description,
         amount: Number(expenseData.amount),
-        currencyCode: groupCurrency,
+        currencyCode: expenseCurrency,
         exchangeRateToGroup: 1.0,
         category: expenseData.category,
         paidByEmail: resolvedPaidByEmail,
         paidByName: resolvedPaidByName,
+        payers: finalPayers,
         splitMethod: expenseData.splitMethod,
         hasReceipt: expenseData.hasReceipt,
         splits: expenseData.splits.map((split, index) => {
@@ -1817,7 +1965,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       pushNotification({
         type: 'expense',
         title: `Expense Updated`,
-        body: `${resolvedPaidByName} updated "${updatedExpense.description}" (${formatCurrency(updatedExpense.amount, groupCurrency)})`,
+        body: `${resolvedPaidByName} updated "${updatedExpense.description}" (${formatAmountWithCode(updatedExpense.amount, expenseCurrency)})`,
         groupId: updatedExpense.groupId,
         expenseId: id,
         actorEmail: updatedExpense.paidByEmail,
@@ -1827,17 +1975,26 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       const client = getSupabaseClient();
       if (client && isOnline) {
         try {
-          const { error: expError } = await client
+          const baseUpdate = {
+            description: updatedExpense.description,
+            amount: updatedExpense.amount,
+            currency_code: updatedExpense.currencyCode,
+            category: updatedExpense.category,
+            paid_by_email: updatedExpense.paidByEmail,
+            split_method: updatedExpense.splitMethod,
+            has_receipt: updatedExpense.hasReceipt,
+          };
+          let { error: expError } = await client
             .from('expenses')
             .update({
-              description: updatedExpense.description,
-              amount: updatedExpense.amount,
-              category: updatedExpense.category,
-              paid_by_email: updatedExpense.paidByEmail,
-              split_method: updatedExpense.splitMethod,
-              has_receipt: updatedExpense.hasReceipt,
+              ...baseUpdate,
+              payers: updatedExpense.payers || [],
             })
             .eq('id', id);
+          if (expError) {
+            const retry = await client.from('expenses').update(baseUpdate).eq('id', id);
+            expError = retry.error;
+          }
 
           if (!expError) {
             await client.from('expense_splits').delete().eq('expense_id', id);
@@ -1889,6 +2046,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       payerName: string;
       recipientName: string;
       amount: number;
+      currencyCode?: string;
       method: string;
       notes?: string;
     }) => {
@@ -1905,6 +2063,11 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
           : settlementData.recipientName;
 
       const targetGroup = groups.find((g) => g.id === settlementData.groupId);
+      const settlementCurrency = (
+        settlementData.currencyCode ||
+        targetGroup?.defaultCurrency ||
+        'USD'
+      ).toUpperCase();
       const payerMember = targetGroup?.members.find(
         (m) => m.name === resolvedPayerName || m.email === resolvedPayerName
       );
@@ -1930,17 +2093,19 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
         recipientEmail,
         recipientName: resolvedRecipientName,
         amount: Number(settlementData.amount),
-        currencyCode: 'USD',
+        currencyCode: settlementCurrency,
         method: settlementData.method,
         notes: settlementData.notes,
         createdAt: nowIso,
       };
 
+      const formattedAmount = formatAmountWithCode(Number(settlementData.amount), settlementCurrency);
+
       const newActivity: ActivityFeedItem = {
         id: `act-${Date.now()}`,
         type: 'settlement_recorded',
         title: `${resolvedPayerName} paid ${resolvedRecipientName}`,
-        subtitle: `Just now • $${Number(settlementData.amount).toFixed(2)} via ${settlementData.method}`,
+        subtitle: `Just now • ${formattedAmount} via ${settlementData.method}`,
         timestamp: nowIso,
         iconName: 'handshake',
         iconColorClass: 'text-primary',
@@ -1957,7 +2122,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
       pushNotification({
         type: 'settlement',
         title: `Payment Recorded`,
-        body: `${resolvedPayerName} paid ${resolvedRecipientName} $${Number(settlementData.amount).toFixed(2)} via ${settlementData.method}`,
+        body: `${resolvedPayerName} paid ${resolvedRecipientName} ${formattedAmount} via ${settlementData.method}`,
         groupId: settlementData.groupId,
         actorEmail: payerEmail,
         actorName: resolvedPayerName,
@@ -1977,7 +2142,7 @@ export function SplitestProvider({ children }: { children: React.ReactNode }) {
             notes: newSettlement.notes || '',
             created_at: newSettlement.createdAt,
           });
-          showToast(`Payment of $${Number(settlementData.amount).toFixed(2)} synced`);
+          showToast(`Payment of ${formattedAmount} synced`);
           return;
         } catch {
         }

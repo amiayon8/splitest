@@ -37,6 +37,14 @@ export interface Group {
   isDirectChat?: boolean;
 }
 
+export interface ExpensePayer {
+  id?: string;
+  expenseId?: string;
+  memberEmail: string;
+  memberName: string;
+  paidAmount: number;
+}
+
 export interface ExpenseSplit {
   id: string;
   expenseId: string;
@@ -66,6 +74,7 @@ export interface Expense {
   category: 'villa' | 'dining' | 'transport' | 'activities' | 'groceries' | 'general';
   paidByEmail: string;
   paidByName: string;
+  payers?: ExpensePayer[];
   splitMethod: 'equal' | 'exact' | 'percentage' | 'shares';
   date: string;
   hasReceipt: boolean;

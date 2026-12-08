@@ -2,8 +2,14 @@
 
 import React, { useMemo, useState } from 'react';
 import { useSplitest } from '@/lib/store';
-import { formatCurrency } from '@/lib/currency';
-import { calculateMemberBalances, calculateDirectDebts, getCurrentUserBalance, getCurrentUserMemberName, isMemberCurrentUser } from '@/lib/split-calculator';
+import { getNonZeroCurrencyEntries } from '@/lib/currency';
+import { MultiCurrencyAmount } from '@/components/MultiCurrencyAmount';
+import {
+  calculateMemberBalancesByCurrency,
+  calculateDirectDebtsByCurrency,
+  getMemberNetBalancesByCurrency,
+  isMemberCurrentUser,
+} from '@/lib/split-calculator';
 import { WalletCardDeck } from '@/components/WalletCardDeck';
 import { buildProfileShareUrl } from '@/lib/users-directory';
 import {
@@ -52,13 +58,18 @@ export function GroupsView() {
   const [friendSearchQuery, setFriendSearchQuery] = useState('');
 
   const groupBalances = useMemo(() => {
-    const map: Record<string, number> = {};
+    const map: Record<string, Record<string, number>> = {};
     for (const group of expenseGroups) {
       const gExpenses = allExpenses.filter((item) => item.groupId === group.id);
       const gSettlements = allSettlements.filter((item) => item.groupId === group.id);
       const memberNames = group.members.map((m) => m.name);
-      const balances = calculateMemberBalances(memberNames, gExpenses, gSettlements);
-      map[group.id] = getCurrentUserBalance(balances, group, userProfile)?.netBalance || 0;
+      const balancesByCurrency = calculateMemberBalancesByCurrency(
+        memberNames,
+        gExpenses,
+        gSettlements,
+        group.defaultCurrency || 'USD'
+      );
+      map[group.id] = getMemberNetBalancesByCurrency(balancesByCurrency, group, userProfile);
     }
     return map;
   }, [expenseGroups, allExpenses, allSettlements, userProfile]);
@@ -66,13 +77,23 @@ export function GroupsView() {
   const friendsList = useMemo(() => {
     const friendsMap = new Map<
       string,
-      { name: string; username?: string; avatarUrl: string; netBalance: number; groupCount: number }
+      {
+        name: string;
+        username?: string;
+        avatarUrl: string;
+        netBalances: Record<string, number>;
+        groupCount: number;
+      }
     >();
 
     for (const group of groups) {
       const gExpenses = allExpenses.filter((item) => item.groupId === group.id);
       const gSettlements = allSettlements.filter((item) => item.groupId === group.id);
-      const directDebts = calculateDirectDebts(gExpenses, gSettlements);
+      const directDebts = calculateDirectDebtsByCurrency(
+        gExpenses,
+        gSettlements,
+        group.defaultCurrency || 'USD'
+      );
 
       for (const member of group.members) {
         if (
@@ -88,20 +109,19 @@ export function GroupsView() {
           name: member.name,
           username: generatedUsername,
           avatarUrl: member.avatarUrl,
-          netBalance: 0,
+          netBalances: {},
           groupCount: 0,
         };
 
-        let pairDebt = 0;
         for (const d of directDebts) {
+          const code = (d.currencyCode || group.defaultCurrency || 'USD').toUpperCase();
           if (isMemberCurrentUser(d.creditor, group, userProfile) && d.debtor.toLowerCase() === member.name.toLowerCase()) {
-            pairDebt += d.amount;
+            current.netBalances[code] = Math.round(((current.netBalances[code] || 0) + d.amount) * 100) / 100;
           } else if (isMemberCurrentUser(d.debtor, group, userProfile) && d.creditor.toLowerCase() === member.name.toLowerCase()) {
-            pairDebt -= d.amount;
+            current.netBalances[code] = Math.round(((current.netBalances[code] || 0) - d.amount) * 100) / 100;
           }
         }
 
-        current.netBalance += pairDebt;
         current.groupCount += 1;
         friendsMap.set(member.name.toLowerCase(), current);
       }
@@ -135,18 +155,22 @@ export function GroupsView() {
         if (friend.name && !existing.name) existing.name = friend.name;
         if (friend.groupCount) existing.groupCount = Math.max(existing.groupCount, friend.groupCount);
       } else {
+        const fallbackBalances: Record<string, number> = {};
+        if (friend.netBalance && Math.abs(friend.netBalance) >= 0.01) {
+          fallbackBalances[activeCurrency.toUpperCase()] = friend.netBalance;
+        }
         friendsMap.set(friendKey, {
           name: friend.name || friend.username || 'Friend',
           username: friend.username,
           avatarUrl: friend.avatarUrl || '',
-          netBalance: friend.netBalance || 0,
+          netBalances: fallbackBalances,
           groupCount: friend.groupCount || 0,
         });
       }
     });
 
     return Array.from(friendsMap.values());
-  }, [groups, allExpenses, allSettlements, allFriendsList, userProfile]);
+  }, [groups, allExpenses, allSettlements, allFriendsList, userProfile, activeCurrency]);
 
   const filteredFriendsList = useMemo(() => {
     const query = friendSearchQuery.trim().toLowerCase().replace(/^@/, '');
@@ -180,8 +204,14 @@ export function GroupsView() {
     setCurrentView('wallet');
   };
 
-  const handleSettleFriend = (friendName: string, amount: number) => {
-    setSettlePrefill({ recipient: friendName, amount: Math.abs(amount) });
+  const handleSettleFriend = (friendName: string, netBalances: Record<string, number>) => {
+    const entries = getNonZeroCurrencyEntries(netBalances);
+    const owedEntry = entries.find((e) => e.amount < 0) || entries[0];
+    setSettlePrefill({
+      recipient: friendName,
+      amount: owedEntry ? Math.abs(owedEntry.amount) : 0,
+      currencyCode: owedEntry?.currencyCode || activeCurrency,
+    });
     setIsSettleModalOpen(true);
   };
 
@@ -272,7 +302,7 @@ export function GroupsView() {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             {expenseGroups.map((group) => {
-              const balance = groupBalances[group.id] || 0;
+              const balanceMap = groupBalances[group.id] || {};
               const isCurrent = activeGroupId === group.id;
 
               return (
@@ -308,20 +338,13 @@ export function GroupsView() {
                       </div>
                     </div>
 
-                    <span
-                      className={`text-sm font-bold tabular-nums shrink-0 ${
-                        balance > 0
-                          ? 'text-[#059669] dark:text-[#34D399]'
-                          : balance < 0
-                          ? 'text-[#E11D48] dark:text-[#FB7185]'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    >
-                      {balance > 0
-                        ? `+${formatCurrency(balance, group.defaultCurrency || activeCurrency)}`
-                        : balance < 0
-                        ? formatCurrency(balance, group.defaultCurrency || activeCurrency)
-                        : 'Settled'}
+                    <span className="text-sm font-bold tabular-nums shrink-0 text-right text-slate-500 dark:text-slate-400">
+                      <MultiCurrencyAmount
+                        balances={balanceMap}
+                        signed={true}
+                        emptyText="Settled"
+                        colorMode="sign"
+                      />
                     </span>
                   </div>
 
@@ -510,45 +533,26 @@ export function GroupsView() {
                     </div>
 
                     <div className="sm:hidden text-right shrink-0">
-                      <span
-                        className={`text-xs font-bold tabular-nums block ${
-                          friend.netBalance > 0
-                            ? 'text-[#059669] dark:text-[#34D399]'
-                            : friend.netBalance < 0
-                            ? 'text-[#E11D48] dark:text-[#FB7185]'
-                            : 'text-slate-400 dark:text-slate-500'
-                        }`}
-                      >
-                        {friend.netBalance > 0
-                          ? `+${formatCurrency(friend.netBalance, activeCurrency)}`
-                          : friend.netBalance < 0
-                          ? formatCurrency(friend.netBalance, activeCurrency)
-                          : 'Settled'}
+                      <span className="text-xs font-bold tabular-nums block text-slate-400 dark:text-slate-500">
+                        <MultiCurrencyAmount
+                          balances={friend.netBalances}
+                          signed={true}
+                          emptyText="Settled"
+                          colorMode="sign"
+                        />
                       </span>
-                      {friend.netBalance !== 0 && (
-                        <span className="text-[10px] text-slate-400 dark:text-slate-500 block">
-                          {friend.netBalance > 0 ? 'owes you' : 'you owe'}
-                        </span>
-                      )}
                     </div>
                   </div>
 
                   <div className="flex items-center justify-between sm:justify-end gap-2.5 pt-2 sm:pt-0 border-t sm:border-t-0 border-slate-100 dark:border-slate-800/80 shrink-0">
                     <div className="hidden sm:block text-right">
-                      <span
-                        className={`text-sm font-bold tabular-nums block ${
-                          friend.netBalance > 0
-                            ? 'text-[#059669] dark:text-[#34D399]'
-                            : friend.netBalance < 0
-                            ? 'text-[#E11D48] dark:text-[#FB7185]'
-                            : 'text-slate-400 dark:text-slate-500'
-                        }`}
-                      >
-                        {friend.netBalance > 0
-                          ? `owes you ${formatCurrency(friend.netBalance, activeCurrency)}`
-                          : friend.netBalance < 0
-                          ? `you owe ${formatCurrency(Math.abs(friend.netBalance), activeCurrency)}`
-                          : 'Settled'}
+                      <span className="text-sm font-bold tabular-nums block text-slate-400 dark:text-slate-500">
+                        <MultiCurrencyAmount
+                          balances={friend.netBalances}
+                          signed={true}
+                          emptyText="Settled"
+                          colorMode="sign"
+                        />
                       </span>
                     </div>
 
@@ -568,10 +572,10 @@ export function GroupsView() {
                         <span>Chat</span>
                       </button>
 
-                      {friend.netBalance !== 0 && (
+                      {getNonZeroCurrencyEntries(friend.netBalances).length > 0 && (
                         <button
                           type="button"
-                          onClick={() => handleSettleFriend(friend.name, friend.netBalance)}
+                          onClick={() => handleSettleFriend(friend.name, friend.netBalances)}
                           className="flex-1 sm:flex-initial px-3.5 py-1.5 rounded-full bg-[#059669] hover:bg-[#047857] text-white text-xs font-semibold transition-all shadow-xs active:scale-98 flex items-center justify-center"
                         >
                           <span>Settle</span>

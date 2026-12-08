@@ -2,10 +2,19 @@
 
 import React, { useMemo } from 'react';
 import { useSplitest } from '@/lib/store';
-import { formatCurrency } from '@/lib/currency';
+import { formatAmountWithCode, getNonZeroCurrencyEntries } from '@/lib/currency';
+import { MultiCurrencyAmount } from '@/components/MultiCurrencyAmount';
 import { LocalTime, formatMonthYear } from '@/lib/timezone';
 import { WalletCardDeck } from '@/components/WalletCardDeck';
-import { calculateMemberBalances, getCurrentUserMemberName, getCurrentUserBalance, isMemberCurrentUser } from '@/lib/split-calculator';
+import {
+  calculateMemberBalancesByCurrency,
+  getMemberNetBalancesByCurrency,
+  calculateUserOweAndOwedByCurrency,
+  getExpensePayerSummary,
+  getExpenseUserNet,
+  getExpensePayers,
+  isMemberCurrentUser,
+} from '@/lib/split-calculator';
 import { Expense } from '@/types';
 import {
   Share2,
@@ -46,59 +55,23 @@ export function ExpenseFeed() {
     activeCurrency,
   } = useSplitest();
 
-  const currentMemberName = useMemo(
-    () => getCurrentUserMemberName(activeGroup, userProfile),
-    [activeGroup, userProfile]
-  );
-
   const isSelf = useMemo(() => {
     return (name: string) => isMemberCurrentUser(name, activeGroup, userProfile);
   }, [activeGroup, userProfile]);
 
   const memberNames = useMemo(() => activeGroup.members.map((m) => m.name), [activeGroup]);
 
-  const memberBalances = useMemo(() => {
-    return calculateMemberBalances(memberNames, expenses, settlements);
-  }, [memberNames, expenses, settlements]);
+  const balancesByCurrency = useMemo(() => {
+    return calculateMemberBalancesByCurrency(memberNames, expenses, settlements, activeCurrency);
+  }, [memberNames, expenses, settlements, activeCurrency]);
 
-  const yourBalance = getCurrentUserBalance(memberBalances, activeGroup, userProfile)?.netBalance || 0;
+  const yourBalanceByCurrency = useMemo(() => {
+    return getMemberNetBalancesByCurrency(balancesByCurrency, activeGroup, userProfile);
+  }, [balancesByCurrency, activeGroup, userProfile]);
 
-  const totalYouOwe = useMemo(() => {
-    let total = 0;
-    for (const exp of expenses) {
-      if (!isSelf(exp.paidByName)) {
-        const yourSplit = exp.splits.find((s) => isSelf(s.memberName));
-        if (yourSplit) {
-          total += yourSplit.shareAmount;
-        }
-      }
-    }
-    for (const settle of settlements) {
-      if (isSelf(settle.payerName)) {
-        total -= settle.amount;
-      }
-    }
-    return Math.max(0, Math.round(total * 100) / 100);
-  }, [expenses, settlements, isSelf]);
-
-  const totalYouAreOwed = useMemo(() => {
-    let total = 0;
-    for (const exp of expenses) {
-      if (isSelf(exp.paidByName)) {
-        for (const split of exp.splits) {
-          if (!isSelf(split.memberName)) {
-            total += split.shareAmount;
-          }
-        }
-      }
-    }
-    for (const settle of settlements) {
-      if (isSelf(settle.recipientName)) {
-        total -= settle.amount;
-      }
-    }
-    return Math.max(0, Math.round(total * 100) / 100);
-  }, [expenses, settlements, isSelf]);
+  const { youOwe: youOweByCurrency, youAreOwed: youAreOwedByCurrency } = useMemo(() => {
+    return calculateUserOweAndOwedByCurrency(expenses, settlements, isSelf, activeCurrency);
+  }, [expenses, settlements, isSelf, activeCurrency]);
 
   const filteredExpenses = useMemo(() => {
     let list = [...expenses];
@@ -117,7 +90,7 @@ export function ExpenseFeed() {
       if (selectedCategory === 'mine') {
         list = list.filter(
           (exp) =>
-            isSelf(exp.paidByName) ||
+            getExpensePayers(exp).some((p) => isSelf(p.memberName)) ||
             exp.splits.some((s) => isSelf(s.memberName) && s.shareAmount > 0)
         );
       } else {
@@ -278,36 +251,46 @@ export function ExpenseFeed() {
           <div className="bg-white dark:bg-[#1E293B] rounded-3xl p-5 border border-slate-200/80 dark:border-slate-800 shadow-xs transition-colors">
             <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Net Position</span>
             <div className="mt-2 flex items-baseline gap-2">
-              <span
-                className={`text-2xl sm:text-3xl font-extrabold tabular-nums tracking-tight ${
-                  yourBalance > 0
-                    ? 'text-[#059669] dark:text-[#10B981]'
-                    : yourBalance < 0
-                    ? 'text-[#E11D48] dark:text-[#F43F5E]'
-                    : 'text-slate-700 dark:text-slate-200'
-                }`}
-              >
-                {yourBalance > 0
-                  ? `+${formatCurrency(yourBalance, activeCurrency)}`
-                  : yourBalance < 0
-                  ? `-${formatCurrency(Math.abs(yourBalance), activeCurrency)}`
-                  : formatCurrency(0, activeCurrency)}
-              </span>
+              {(() => {
+                const entries = getNonZeroCurrencyEntries(yourBalanceByCurrency);
+                return (
+                  <span
+                    className={`${
+                      entries.length > 1 ? 'text-xl sm:text-2xl' : 'text-2xl sm:text-3xl'
+                    } font-extrabold tabular-nums tracking-tight text-slate-700 dark:text-slate-200`}
+                  >
+                    <MultiCurrencyAmount
+                      balances={yourBalanceByCurrency}
+                      signed={true}
+                      emptyText={formatAmountWithCode(0, activeCurrency, { signed: false })}
+                      colorMode="sign"
+                    />
+                  </span>
+                );
+              })()}
             </div>
             <p className="text-xs text-slate-400 dark:text-slate-500 mt-1">
-              {yourBalance > 0
-                ? 'You are owed in total'
-                : yourBalance < 0
-                ? 'You owe in total'
-                : 'All debts settled'}
+              {(() => {
+                const entries = getNonZeroCurrencyEntries(yourBalanceByCurrency);
+                if (entries.length === 0) return 'All debts settled';
+                if (entries.length === 1) {
+                  return entries[0].amount > 0 ? 'You are owed in total' : 'You owe in total';
+                }
+                return 'Net across currencies';
+              })()}
             </p>
           </div>
 
           <div className="bg-[#FFE4E6]/60 dark:bg-[#881337]/30 rounded-3xl p-5 border border-[#FECDD3] dark:border-[#9F1239] shadow-xs transition-colors">
             <span className="text-xs font-semibold text-[#9F1239] dark:text-[#FECDD3] uppercase tracking-wider">You Owe</span>
             <div className="mt-2">
-              <span className="text-2xl sm:text-3xl font-extrabold text-[#9F1239] dark:text-[#FECDD3] tabular-nums tracking-tight">
-                {formatCurrency(totalYouOwe, activeCurrency)}
+              <span className="text-xl sm:text-2xl font-extrabold text-[#9F1239] dark:text-[#FECDD3] tabular-nums tracking-tight">
+                <MultiCurrencyAmount
+                  balances={youOweByCurrency}
+                  signed={false}
+                  emptyText={formatAmountWithCode(0, activeCurrency, { signed: false })}
+                  colorMode="inherit"
+                />
               </span>
             </div>
             <p className="text-xs text-[#9F1239]/80 dark:text-[#FECDD3]/80 mt-1">Pending payments to members</p>
@@ -316,8 +299,13 @@ export function ExpenseFeed() {
           <div className="bg-[#D1FAE5]/60 dark:bg-[#064E3B]/30 rounded-3xl p-5 border border-[#A7F3D0] dark:border-[#047857] shadow-xs transition-colors">
             <span className="text-xs font-semibold text-[#065F46] dark:text-[#A7F3D0] uppercase tracking-wider">You Are Owed</span>
             <div className="mt-2">
-              <span className="text-2xl sm:text-3xl font-extrabold text-[#065F46] dark:text-[#A7F3D0] tabular-nums tracking-tight">
-                {formatCurrency(totalYouAreOwed, activeCurrency)}
+              <span className="text-xl sm:text-2xl font-extrabold text-[#065F46] dark:text-[#A7F3D0] tabular-nums tracking-tight">
+                <MultiCurrencyAmount
+                  balances={youAreOwedByCurrency}
+                  signed={false}
+                  emptyText={formatAmountWithCode(0, activeCurrency, { signed: false })}
+                  colorMode="inherit"
+                />
               </span>
             </div>
             <p className="text-xs text-[#065F46]/80 dark:text-[#A7F3D0]/80 mt-1">Pending reimbursements</p>
@@ -399,8 +387,9 @@ export function ExpenseFeed() {
                   {monthExpenses.map((expense) => {
                     const isSelected = selectedExpenseId === expense.id;
                     const IconComponent = getCategoryIcon(expense.category);
-                    const isPayerYou = isSelf(expense.paidByName);
-                    const yourSplit = expense.splits.find((s) => isSelf(s.memberName));
+                    const expCurrency = expense.currencyCode || activeCurrency;
+                    const payerSummary = getExpensePayerSummary(expense, isSelf);
+                    const { userPaid, userNet } = getExpenseUserNet(expense, isSelf);
 
                     return (
                       <div
@@ -424,8 +413,10 @@ export function ExpenseFeed() {
                               )}
                             </div>
                             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                              {isPayerYou ? 'You paid' : `${expense.paidByName} paid`}{' '}
-                              <strong className="text-slate-700 dark:text-slate-200">{formatCurrency(expense.amount, expense.currencyCode || activeCurrency)}</strong>
+                              {payerSummary} paid{' '}
+                              <strong className="text-slate-700 dark:text-slate-200">
+                                {formatAmountWithCode(expense.amount, expCurrency)}
+                              </strong>
                               {' • '}
                               <LocalTime isoString={expense.date} format="short" />
                             </p>
@@ -433,20 +424,22 @@ export function ExpenseFeed() {
                         </div>
 
                         <div className="text-right shrink-0">
-                          {isPayerYou ? (
+                          {userNet > 0.009 ? (
                             <div>
                               <span className="text-[11px] font-semibold text-[#059669] dark:text-[#10B981] block">you lent</span>
                               <span className="text-sm font-bold text-[#059669] dark:text-[#10B981] tabular-nums">
-                                +{formatCurrency(expense.amount - (yourSplit?.shareAmount || 0), activeCurrency)}
+                                {formatAmountWithCode(userNet, expCurrency, { signed: true })}
                               </span>
                             </div>
-                          ) : yourSplit && yourSplit.shareAmount > 0 ? (
+                          ) : userNet < -0.009 ? (
                             <div>
                               <span className="text-[11px] font-semibold text-[#E11D48] dark:text-[#F43F5E] block">you borrowed</span>
                               <span className="text-sm font-bold text-[#E11D48] dark:text-[#F43F5E] tabular-nums">
-                                -{formatCurrency(yourSplit.shareAmount, activeCurrency)}
+                                {formatAmountWithCode(userNet, expCurrency, { signed: true })}
                               </span>
                             </div>
+                          ) : userPaid > 0 ? (
+                            <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">settled</span>
                           ) : (
                             <span className="text-xs text-slate-400 dark:text-slate-500 font-medium">not involved</span>
                           )}

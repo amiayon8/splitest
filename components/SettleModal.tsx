@@ -1,13 +1,24 @@
 'use client';
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { useSplitest } from '@/lib/store';
-import { getCurrentUserMemberName, isMemberCurrentUser } from '@/lib/split-calculator';
+import {
+  getCurrentUserMemberName,
+  isMemberCurrentUser,
+  calculateDirectDebtsByCurrency,
+} from '@/lib/split-calculator';
+import {
+  SUPPORTED_CURRENCIES,
+  getCurrencyInfo,
+  formatAmountWithCode,
+} from '@/lib/currency';
 import { X, Handshake, Check } from 'lucide-react';
 
 export function SettleModal() {
   const {
     activeGroup,
+    expenses,
+    settlements,
     userProfile,
     isSettleModalOpen,
     setIsSettleModalOpen,
@@ -35,11 +46,48 @@ export function SettleModal() {
     if (settlePrefill?.amount) return settlePrefill.amount.toFixed(2);
     return '50.00';
   });
+  const [selectedCurrency, setSelectedCurrency] = useState(
+    () => settlePrefill?.currencyCode || activeGroup.defaultCurrency || activeCurrency || 'USD'
+  );
 
   const [method, setMethod] = useState('Bank Transfer');
   const [notes, setNotes] = useState('');
 
+  useEffect(() => {
+    if (!isSettleModalOpen) return;
+    setPayer(currentUserName);
+    if (settlePrefill?.recipient) {
+      setRecipient(settlePrefill.recipient);
+    } else {
+      const otherMembers = activeGroup.members.filter(
+        (m) => m.name !== currentUserName && m.name !== 'You'
+      );
+      setRecipient(otherMembers[0]?.name || '');
+    }
+    if (settlePrefill?.amount) {
+      setAmountInput(settlePrefill.amount.toFixed(2));
+    }
+    setSelectedCurrency(
+      (settlePrefill?.currencyCode || activeGroup.defaultCurrency || activeCurrency || 'USD').toUpperCase()
+    );
+  }, [isSettleModalOpen, settlePrefill, currentUserName, activeGroup, activeCurrency]);
+
   const currentRecipient = recipient || activeGroup.members.filter((m) => m.name !== payer)[0]?.name || '';
+
+  const pairDebts = useMemo(() => {
+    const allDebts = calculateDirectDebtsByCurrency(
+      expenses,
+      settlements,
+      activeGroup.defaultCurrency || 'USD'
+    );
+    return allDebts.filter(
+      (d) =>
+        d.debtor.toLowerCase() === payer.toLowerCase() &&
+        d.creditor.toLowerCase() === currentRecipient.toLowerCase()
+    );
+  }, [expenses, settlements, activeGroup.defaultCurrency, payer, currentRecipient]);
+
+  const currencyInfo = useMemo(() => getCurrencyInfo(selectedCurrency), [selectedCurrency]);
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -51,12 +99,15 @@ export function SettleModal() {
       payerName: payer,
       recipientName: currentRecipient,
       amount: parsedAmount,
+      currencyCode: selectedCurrency,
       method,
       notes: notes.trim(),
     });
 
     setIsSettleModalOpen(false);
-    showToast(`Recorded settlement of $${parsedAmount.toFixed(2)} to ${currentRecipient}`);
+    showToast(
+      `Recorded settlement of ${formatAmountWithCode(parsedAmount, selectedCurrency)} to ${currentRecipient}`
+    );
   };
 
   if (!isSettleModalOpen) return null;
@@ -127,19 +178,62 @@ export function SettleModal() {
             </div>
           </div>
 
+          {pairDebts.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 mr-1">
+                Owed:
+              </span>
+              {pairDebts.map((debt) => {
+                const code = (debt.currencyCode || selectedCurrency).toUpperCase();
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => {
+                      setSelectedCurrency(code);
+                      setAmountInput(debt.amount.toFixed(2));
+                    }}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-[#D1FAE5] dark:bg-[#064E3B]/60 text-[#065F46] dark:text-[#A7F3D0] hover:opacity-90 transition-opacity tabular-nums"
+                  >
+                    {formatAmountWithCode(debt.amount, code)}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div>
-            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Amount ({activeCurrency})</label>
-            <div className="relative">
-              <input
-                type="number"
-                step="0.01"
-                min="0.01"
-                value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
-                placeholder="0.00"
-                required
-                className="w-full h-12 px-4 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-base font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981] tabular-nums"
-              />
+            <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+              Amount & Currency
+            </label>
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1 flex items-center">
+                <span className="absolute left-4 text-sm font-bold text-slate-400 dark:text-slate-500 pointer-events-none select-none">
+                  {currencyInfo.symbol}
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder="0.00"
+                  required
+                  className="w-full h-12 pl-10 pr-4 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-base font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981] tabular-nums"
+                />
+              </div>
+              <select
+                value={selectedCurrency}
+                onChange={(e) => setSelectedCurrency(e.target.value)}
+                aria-label="Select settlement currency"
+                className="h-12 px-3 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981]"
+              >
+                {SUPPORTED_CURRENCIES.map((c) => (
+                  <option key={c.code} value={c.code} className="dark:bg-[#1E293B] dark:text-slate-200">
+                    {c.code} ({c.symbol})
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 

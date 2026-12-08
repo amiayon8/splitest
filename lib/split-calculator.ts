@@ -1,5 +1,61 @@
 import { Expense, Settlement, SimplifiedDebt, MemberBalanceSummary, CategoryBreakdownItem, Group, UserProfile } from '@/types';
 
+export function getExpensePayers(
+  expense: Expense
+): { memberName: string; memberEmail: string; paidAmount: number }[] {
+  if (expense.payers && expense.payers.length > 0) {
+    const valid = expense.payers
+      .filter((p) => Number(p.paidAmount) > 0)
+      .map((p) => ({
+        memberName: p.memberName,
+        memberEmail: p.memberEmail || '',
+        paidAmount: Number(p.paidAmount),
+      }));
+    if (valid.length > 0) return valid;
+  }
+  return [
+    {
+      memberName: expense.paidByName,
+      memberEmail: expense.paidByEmail || '',
+      paidAmount: Number(expense.amount),
+    },
+  ];
+}
+
+export function getExpenseUserNet(
+  expense: Expense,
+  isSelf: (name: string) => boolean
+): { userPaid: number; userShare: number; userNet: number } {
+  const payers = getExpensePayers(expense);
+  const userPaid = payers
+    .filter((p) => isSelf(p.memberName))
+    .reduce((sum, p) => sum + Number(p.paidAmount), 0);
+  const userShare = expense.splits
+    .filter((s) => isSelf(s.memberName))
+    .reduce((sum, s) => sum + Number(s.shareAmount), 0);
+  const userNet = Math.round((userPaid - userShare) * 100) / 100;
+  return {
+    userPaid: Math.round(userPaid * 100) / 100,
+    userShare: Math.round(userShare * 100) / 100,
+    userNet,
+  };
+}
+
+export function getExpensePayerSummary(
+  expense: Expense,
+  isSelf: (name: string) => boolean
+): string {
+  const payers = getExpensePayers(expense);
+  if (payers.length === 1) {
+    return isSelf(payers[0].memberName) ? 'You' : payers[0].memberName;
+  }
+  const names = payers.map((p) => (isSelf(p.memberName) ? 'You' : p.memberName));
+  if (names.length === 2) {
+    return `${names[0]} & ${names[1]}`;
+  }
+  return `${names[0]} + ${names.length - 1} others`;
+}
+
 export function calculateMemberBalances(
   members: string[],
   expenses: Expense[],
@@ -17,15 +73,17 @@ export function calculateMemberBalances(
   }
 
   for (const expense of expenses) {
-    if (!summaries[expense.paidByName]) {
-      summaries[expense.paidByName] = {
-        memberName: expense.paidByName,
-        totalPaid: 0,
-        totalOwed: 0,
-        netBalance: 0,
-      };
+    for (const payer of getExpensePayers(expense)) {
+      if (!summaries[payer.memberName]) {
+        summaries[payer.memberName] = {
+          memberName: payer.memberName,
+          totalPaid: 0,
+          totalOwed: 0,
+          netBalance: 0,
+        };
+      }
+      summaries[payer.memberName].totalPaid += Number(payer.paidAmount);
     }
-    summaries[expense.paidByName].totalPaid += Number(expense.amount);
 
     for (const split of expense.splits) {
       if (!summaries[split.memberName]) {
@@ -41,12 +99,24 @@ export function calculateMemberBalances(
   }
 
   for (const settlement of settlements) {
-    if (summaries[settlement.payerName]) {
-      summaries[settlement.payerName].totalPaid += Number(settlement.amount);
+    if (!summaries[settlement.payerName]) {
+      summaries[settlement.payerName] = {
+        memberName: settlement.payerName,
+        totalPaid: 0,
+        totalOwed: 0,
+        netBalance: 0,
+      };
     }
-    if (summaries[settlement.recipientName]) {
-      summaries[settlement.recipientName].totalOwed += Number(settlement.amount);
+    if (!summaries[settlement.recipientName]) {
+      summaries[settlement.recipientName] = {
+        memberName: settlement.recipientName,
+        totalPaid: 0,
+        totalOwed: 0,
+        netBalance: 0,
+      };
     }
+    summaries[settlement.payerName].totalPaid += Number(settlement.amount);
+    summaries[settlement.recipientName].totalOwed += Number(settlement.amount);
   }
 
   for (const key of Object.keys(summaries)) {
@@ -119,12 +189,43 @@ export function calculateDirectDebts(
   }
 
   for (const expense of expenses) {
-    const payer = expense.paidByName;
-    for (const split of expense.splits) {
-      const debtor = split.memberName;
-      if (debtor === payer) continue;
-      ensurePair(debtor, payer);
-      pairwiseNet[debtor][payer] += Number(split.shareAmount);
+    const payers = getExpensePayers(expense);
+    if (payers.length === 1) {
+      const payer = payers[0].memberName;
+      for (const split of expense.splits) {
+        const debtor = split.memberName;
+        if (debtor === payer) continue;
+        ensurePair(debtor, payer);
+        pairwiseNet[debtor][payer] += Number(split.shareAmount);
+      }
+    } else {
+      const memberNets: Record<string, number> = {};
+      for (const p of payers) {
+        memberNets[p.memberName] = (memberNets[p.memberName] || 0) + Number(p.paidAmount);
+      }
+      for (const s of expense.splits) {
+        memberNets[s.memberName] = (memberNets[s.memberName] || 0) - Number(s.shareAmount);
+      }
+
+      const creditors = Object.entries(memberNets)
+        .filter(([, net]) => net > 0.001)
+        .map(([name, net]) => ({ name, net }));
+      const debtors = Object.entries(memberNets)
+        .filter(([, net]) => net < -0.001)
+        .map(([name, net]) => ({ name, net: Math.abs(net) }));
+
+      const totalPositive = creditors.reduce((sum, c) => sum + c.net, 0);
+      if (totalPositive > 0.001) {
+        for (const debtor of debtors) {
+          for (const creditor of creditors) {
+            const share = debtor.net * (creditor.net / totalPositive);
+            if (share > 0.001) {
+              ensurePair(debtor.name, creditor.name);
+              pairwiseNet[debtor.name][creditor.name] += share;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -337,5 +438,171 @@ export function isMemberCurrentUser(
   }
 
   return false;
+}
+
+export function getDistinctCurrencies(
+  expenses: Expense[],
+  settlements: Settlement[],
+  defaultCurrency: string = 'USD'
+): string[] {
+  const codes = new Set<string>();
+  for (const exp of expenses) {
+    codes.add((exp.currencyCode || defaultCurrency || 'USD').toUpperCase());
+  }
+  for (const settle of settlements) {
+    codes.add((settle.currencyCode || defaultCurrency || 'USD').toUpperCase());
+  }
+  if (codes.size === 0) {
+    codes.add((defaultCurrency || 'USD').toUpperCase());
+  }
+  return Array.from(codes);
+}
+
+export function calculateMemberBalancesByCurrency(
+  members: string[],
+  expenses: Expense[],
+  settlements: Settlement[],
+  defaultCurrency: string = 'USD'
+): Record<string, Record<string, MemberBalanceSummary>> {
+  const currencies = getDistinctCurrencies(expenses, settlements, defaultCurrency);
+  const result: Record<string, Record<string, MemberBalanceSummary>> = {};
+
+  for (const code of currencies) {
+    const expInCurrency = expenses.filter(
+      (e) => (e.currencyCode || defaultCurrency || 'USD').toUpperCase() === code
+    );
+    const settleInCurrency = settlements.filter(
+      (s) => (s.currencyCode || defaultCurrency || 'USD').toUpperCase() === code
+    );
+    result[code] = calculateMemberBalances(members, expInCurrency, settleInCurrency);
+  }
+
+  return result;
+}
+
+export function calculateSimplifiedDebtsByCurrency(
+  members: string[],
+  expenses: Expense[],
+  settlements: Settlement[],
+  defaultCurrency: string = 'USD'
+): SimplifiedDebt[] {
+  const byCurrency = calculateMemberBalancesByCurrency(members, expenses, settlements, defaultCurrency);
+  const allDebts: SimplifiedDebt[] = [];
+
+  for (const [code, balances] of Object.entries(byCurrency)) {
+    const debts = calculateSimplifiedDebts(balances);
+    for (const d of debts) {
+      allDebts.push({ ...d, currencyCode: code });
+    }
+  }
+
+  return allDebts;
+}
+
+export function calculateDirectDebtsByCurrency(
+  expenses: Expense[],
+  settlements: Settlement[],
+  defaultCurrency: string = 'USD'
+): SimplifiedDebt[] {
+  const currencies = getDistinctCurrencies(expenses, settlements, defaultCurrency);
+  const allDebts: SimplifiedDebt[] = [];
+
+  for (const code of currencies) {
+    const expInCurrency = expenses.filter(
+      (e) => (e.currencyCode || defaultCurrency || 'USD').toUpperCase() === code
+    );
+    const settleInCurrency = settlements.filter(
+      (s) => (s.currencyCode || defaultCurrency || 'USD').toUpperCase() === code
+    );
+    const debts = calculateDirectDebts(expInCurrency, settleInCurrency);
+    for (const d of debts) {
+      allDebts.push({ ...d, currencyCode: code });
+    }
+  }
+
+  return allDebts;
+}
+
+export function getMemberNetBalancesByCurrency(
+  balancesByCurrency: Record<string, Record<string, MemberBalanceSummary>>,
+  group?: Group | null,
+  userProfile?: UserProfile | null,
+  memberName?: string
+): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const [code, balances] of Object.entries(balancesByCurrency)) {
+    const summary = memberName
+      ? balances[memberName] ||
+        Object.entries(balances).find(
+          ([k]) => k.trim().toLowerCase() === memberName.trim().toLowerCase()
+        )?.[1]
+      : getCurrentUserBalance(balances, group, userProfile);
+    if (summary && Math.abs(summary.netBalance) >= 0.01) {
+      result[code] = summary.netBalance;
+    }
+  }
+  return result;
+}
+
+export function getMemberPaidAndOwedByCurrency(
+  balancesByCurrency: Record<string, Record<string, MemberBalanceSummary>>,
+  memberName: string
+): {
+  totalPaid: Record<string, number>;
+  totalOwed: Record<string, number>;
+  netBalance: Record<string, number>;
+} {
+  const totalPaid: Record<string, number> = {};
+  const totalOwed: Record<string, number> = {};
+  const netBalance: Record<string, number> = {};
+
+  for (const [code, balances] of Object.entries(balancesByCurrency)) {
+    const summary =
+      balances[memberName] ||
+      Object.entries(balances).find(
+        ([k]) => k.trim().toLowerCase() === memberName.trim().toLowerCase()
+      )?.[1];
+    if (summary) {
+      if (summary.totalPaid >= 0.01) totalPaid[code] = summary.totalPaid;
+      if (summary.totalOwed >= 0.01) totalOwed[code] = summary.totalOwed;
+      if (Math.abs(summary.netBalance) >= 0.01) netBalance[code] = summary.netBalance;
+    }
+  }
+
+  return { totalPaid, totalOwed, netBalance };
+}
+
+export function calculateUserOweAndOwedByCurrency(
+  expenses: Expense[],
+  settlements: Settlement[],
+  isSelf: (name: string) => boolean,
+  defaultCurrency: string = 'USD'
+): { youOwe: Record<string, number>; youAreOwed: Record<string, number> } {
+  const directDebts = calculateDirectDebtsByCurrency(expenses, settlements, defaultCurrency);
+  const youOwe: Record<string, number> = {};
+  const youAreOwed: Record<string, number> = {};
+
+  for (const debt of directDebts) {
+    const code = (debt.currencyCode || defaultCurrency || 'USD').toUpperCase();
+    if (isSelf(debt.debtor)) {
+      youOwe[code] = Math.round(((youOwe[code] || 0) + debt.amount) * 100) / 100;
+    } else if (isSelf(debt.creditor)) {
+      youAreOwed[code] = Math.round(((youAreOwed[code] || 0) + debt.amount) * 100) / 100;
+    }
+  }
+
+  return { youOwe, youAreOwed };
+}
+
+export function calculateTotalsByCurrency(
+  expenses: Expense[],
+  defaultCurrency: string = 'USD'
+): Record<string, number> {
+  const totals: Record<string, number> = {};
+  for (const exp of expenses) {
+    const code = (exp.currencyCode || defaultCurrency || 'USD').toUpperCase();
+    totals[code] = Math.round(((totals[code] || 0) + Number(exp.amount)) * 100) / 100;
+  }
+  return totals;
 }
 

@@ -2,8 +2,14 @@
 
 import React, { useState, useMemo, useRef, useEffect } from "react";
 import { useSplitest } from "@/lib/store";
-import { formatCurrency } from "@/lib/currency";
-import { calculateMemberBalances, getCurrentUserBalance, getCurrentUserMemberName, isMemberCurrentUser } from "@/lib/split-calculator";
+import { formatCurrency, formatAmountWithCode, getNonZeroCurrencyEntries } from "@/lib/currency";
+import { MultiCurrencyAmount } from "@/components/MultiCurrencyAmount";
+import {
+  calculateMemberBalancesByCurrency,
+  getMemberNetBalancesByCurrency,
+  calculateUserOweAndOwedByCurrency,
+  isMemberCurrentUser,
+} from "@/lib/split-calculator";
 import {
   Plus,
   Handshake,
@@ -57,7 +63,11 @@ export function WalletCardDeck() {
   const groupStats = useMemo(() => {
     const map: Record<
       string,
-      { net: number; youOwe: number; youAreOwed: number }
+      {
+        netByCurrency: Record<string, number>;
+        youOweByCurrency: Record<string, number>;
+        youAreOwedByCurrency: Record<string, number>;
+      }
     > = {};
     for (const group of expenseGroups) {
       const gExpenses = allExpenses.filter((item) => item.groupId === group.id);
@@ -65,42 +75,29 @@ export function WalletCardDeck() {
         (item) => item.groupId === group.id,
       );
       const memberNames = group.members.map((m) => m.name);
-      const balances = calculateMemberBalances(
+      const balancesByCurrency = calculateMemberBalancesByCurrency(
         memberNames,
         gExpenses,
         gSettlements,
+        group.defaultCurrency || 'USD'
       );
-      const currentMemberName = getCurrentUserMemberName(group, userProfile);
       const isSelf = (n: string) => isMemberCurrentUser(n, group, userProfile);
-      const net = getCurrentUserBalance(balances, group, userProfile)?.netBalance || 0;
-
-      let youOwe = 0;
-      for (const exp of gExpenses) {
-        if (!isSelf(exp.paidByName)) {
-          const yourSplit = exp.splits.find((s) => isSelf(s.memberName));
-          if (yourSplit) youOwe += yourSplit.shareAmount;
-        }
-      }
-      for (const settle of gSettlements) {
-        if (isSelf(settle.payerName)) youOwe -= settle.amount;
-      }
-
-      let youAreOwed = 0;
-      for (const exp of gExpenses) {
-        if (isSelf(exp.paidByName)) {
-          for (const split of exp.splits) {
-            if (!isSelf(split.memberName)) youAreOwed += split.shareAmount;
-          }
-        }
-      }
-      for (const settle of gSettlements) {
-        if (isSelf(settle.recipientName)) youAreOwed -= settle.amount;
-      }
+      const netByCurrency = getMemberNetBalancesByCurrency(
+        balancesByCurrency,
+        group,
+        userProfile
+      );
+      const { youOwe, youAreOwed } = calculateUserOweAndOwedByCurrency(
+        gExpenses,
+        gSettlements,
+        isSelf,
+        group.defaultCurrency || 'USD'
+      );
 
       map[group.id] = {
-        net,
-        youOwe: Math.max(0, Math.round(youOwe * 100) / 100),
-        youAreOwed: Math.max(0, Math.round(youAreOwed * 100) / 100),
+        netByCurrency,
+        youOweByCurrency: youOwe,
+        youAreOwedByCurrency: youAreOwed,
       };
     }
     return map;
@@ -321,11 +318,13 @@ export function WalletCardDeck() {
           {expenseGroups.map((group, index) => {
             const isSelected = index === currentIndex;
             const stats = groupStats[group.id] || {
-              net: 0,
-              youOwe: 0,
-              youAreOwed: 0,
+              netByCurrency: {},
+              youOweByCurrency: {},
+              youAreOwedByCurrency: {},
             };
-            const net = stats.net;
+            const netEntries = getNonZeroCurrencyEntries(stats.netByCurrency);
+            const isAllPositive = netEntries.length > 0 && netEntries.every((e) => e.amount > 0);
+            const isAllNegative = netEntries.length > 0 && netEntries.every((e) => e.amount < 0);
             const isGroupViewOnly = group.userRole === "viewer";
             const dynamicRotation = isDragging && isSelected
               ? Math.max(-2, Math.min(2, dragDeltaX * 0.012))
@@ -355,9 +354,9 @@ export function WalletCardDeck() {
                   <div className="flex items-center gap-3">
                     <div
                       className={`w-12 h-12 rounded-2xl flex items-center justify-center font-bold text-lg transition-colors ${
-                        net > 0
+                        isAllPositive
                           ? "bg-[#D1FAE5] dark:bg-[#064E3B]/70 text-[#065F46] dark:text-[#A7F3D0]"
-                          : net < 0
+                          : isAllNegative
                             ? "bg-[#FFE4E6] dark:bg-[#881337]/70 text-[#9F1239] dark:text-[#FECDD3]"
                             : "bg-[#F1F5F9] dark:bg-slate-800 text-slate-700 dark:text-slate-300"
                       }`}
@@ -454,30 +453,37 @@ export function WalletCardDeck() {
                   <span className="text-[11px] uppercase font-bold text-slate-400 dark:text-slate-500 tracking-wider block">
                     Current Balance
                   </span>
-                  <div className="flex items-baseline gap-2 mt-1">
-                    <span
-                      className={`text-3xl sm:text-4xl font-extrabold tabular-nums tracking-tight ${
-                        net > 0
-                          ? "text-[#059669] dark:text-[#10B981]"
-                          : net < 0
-                            ? "text-[#E11D48] dark:text-[#F43F5E]"
-                            : "text-slate-800 dark:text-slate-200"
-                      }`}
-                    >
-                      {net > 0
-                        ? `+${formatCurrency(net, group.defaultCurrency || activeCurrency)}`
-                        : net < 0
-                          ? `-${formatCurrency(Math.abs(net), group.defaultCurrency || activeCurrency)}`
-                          : formatCurrency(0, group.defaultCurrency || activeCurrency)}
-                    </span>
-                    <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                      {net > 0
-                        ? "owed to you"
-                        : net < 0
-                          ? "you owe"
-                          : "all settled"}
-                    </span>
-                  </div>
+                  {(() => {
+                    const entries = getNonZeroCurrencyEntries(stats.netByCurrency);
+                    const hasAny = entries.length > 0;
+                    const singlePos = entries.length === 1 && entries[0].amount > 0;
+                    const singleNeg = entries.length === 1 && entries[0].amount < 0;
+                    return (
+                      <div className="flex flex-wrap items-baseline gap-2 mt-1">
+                        <span
+                          className={`font-extrabold tabular-nums tracking-tight ${
+                            entries.length > 1 ? "text-xl sm:text-2xl" : "text-2xl sm:text-3xl"
+                          } text-slate-800 dark:text-slate-200`}
+                        >
+                          <MultiCurrencyAmount
+                            balances={stats.netByCurrency}
+                            signed={true}
+                            emptyText={formatAmountWithCode(0, group.defaultCurrency || activeCurrency, { signed: false })}
+                            colorMode="sign"
+                          />
+                        </span>
+                        <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">
+                          {!hasAny
+                            ? "all settled"
+                            : singlePos
+                              ? "owed to you"
+                              : singleNeg
+                                ? "you owe"
+                                : "net across currencies"}
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 <div className="grid grid-cols-2 gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
@@ -486,7 +492,12 @@ export function WalletCardDeck() {
                       You Owe
                     </span>
                     <span className="text-sm font-bold text-[#9F1239] dark:text-[#FECDD3] tabular-nums mt-0.5 block">
-                      {formatCurrency(stats.youOwe, group.defaultCurrency || activeCurrency)}
+                      <MultiCurrencyAmount
+                        balances={stats.youOweByCurrency}
+                        signed={false}
+                        emptyText={formatAmountWithCode(0, group.defaultCurrency || activeCurrency, { signed: false })}
+                        colorMode="inherit"
+                      />
                     </span>
                   </div>
 
@@ -495,7 +506,12 @@ export function WalletCardDeck() {
                       You Are Owed
                     </span>
                     <span className="text-sm font-bold text-[#065F46] dark:text-[#A7F3D0] tabular-nums mt-0.5 block">
-                      {formatCurrency(stats.youAreOwed, group.defaultCurrency || activeCurrency)}
+                      <MultiCurrencyAmount
+                        balances={stats.youAreOwedByCurrency}
+                        signed={false}
+                        emptyText={formatAmountWithCode(0, group.defaultCurrency || activeCurrency, { signed: false })}
+                        colorMode="inherit"
+                      />
                     </span>
                   </div>
                 </div>

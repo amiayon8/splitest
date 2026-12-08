@@ -2,12 +2,17 @@
 
 import React, { useState, useMemo } from 'react';
 import { useSplitest } from '@/lib/store';
-import { formatCurrency } from '@/lib/currency';
+import { formatAmountWithCode, getNonZeroCurrencyEntries } from '@/lib/currency';
+import { MultiCurrencyAmount } from '@/components/MultiCurrencyAmount';
 import { LocalTime } from '@/lib/timezone';
 import {
-  calculateMemberBalances,
-  calculateSimplifiedDebts,
-  calculateDirectDebts,
+  calculateMemberBalancesByCurrency,
+  calculateSimplifiedDebtsByCurrency,
+  calculateDirectDebtsByCurrency,
+  calculateTotalsByCurrency,
+  getMemberNetBalancesByCurrency,
+  getExpensePayers,
+  getExpensePayerSummary,
   calculateCategoryBreakdown,
   getCurrentUserMemberName,
   isMemberCurrentUser,
@@ -52,36 +57,40 @@ export function InspectorPane() {
 
   const memberNames = useMemo(() => activeGroup.members.map((m) => m.name), [activeGroup]);
 
-  const memberBalances = useMemo(() => {
-    return calculateMemberBalances(memberNames, expenses, settlements);
-  }, [memberNames, expenses, settlements]);
+  const balancesByCurrency = useMemo(() => {
+    return calculateMemberBalancesByCurrency(memberNames, expenses, settlements, activeCurrency);
+  }, [memberNames, expenses, settlements, activeCurrency]);
 
   const debts = useMemo(() => {
     if (simplifyDebts) {
-      return calculateSimplifiedDebts(memberBalances);
+      return calculateSimplifiedDebtsByCurrency(memberNames, expenses, settlements, activeCurrency);
     }
-    return calculateDirectDebts(expenses, settlements);
-  }, [simplifyDebts, memberBalances, expenses, settlements]);
+    return calculateDirectDebtsByCurrency(expenses, settlements, activeCurrency);
+  }, [simplifyDebts, memberNames, expenses, settlements, activeCurrency]);
 
   const categoryBreakdown = useMemo(() => {
     return calculateCategoryBreakdown(expenses);
   }, [expenses]);
 
-  const totalGroupSpending = useMemo(() => {
-    return expenses.reduce((sum, e) => sum + e.amount, 0);
-  }, [expenses]);
+  const totalsByCurrency = useMemo(() => {
+    return calculateTotalsByCurrency(expenses, activeCurrency);
+  }, [expenses, activeCurrency]);
 
-  const averagePerPerson = useMemo(() => {
-    if (activeGroup.members.length === 0) return 0;
-    return totalGroupSpending / activeGroup.members.length;
-  }, [totalGroupSpending, activeGroup.members]);
+  const averageByCurrency = useMemo(() => {
+    const count = activeGroup.members.length || 1;
+    const avg: Record<string, number> = {};
+    for (const [code, total] of Object.entries(totalsByCurrency)) {
+      avg[code] = Math.round((total / count) * 100) / 100;
+    }
+    return avg;
+  }, [totalsByCurrency, activeGroup.members.length]);
 
-  const handleRemindDebt = (debtor: string, amount: number) => {
-    showToast(`Payment reminder sent to ${debtor} for $${amount.toFixed(2)}`);
+  const handleRemindDebt = (debtor: string, amount: number, currencyCode?: string) => {
+    showToast(`Payment reminder sent to ${debtor} for ${formatAmountWithCode(amount, currencyCode || activeCurrency)}`);
   };
 
-  const handlePayDebt = (creditor: string, amount: number) => {
-    setSettlePrefill({ recipient: creditor, amount });
+  const handlePayDebt = (creditor: string, amount: number, currencyCode?: string) => {
+    setSettlePrefill({ recipient: creditor, amount, currencyCode: currencyCode || activeCurrency });
     setIsSettleModalOpen(true);
   };
 
@@ -203,7 +212,7 @@ export function InspectorPane() {
 
                       <div className="flex items-center gap-2 shrink-0">
                         <span className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                          {formatCurrency(item.amount, activeCurrency)}
+                          {formatAmountWithCode(item.amount, item.currencyCode || activeCurrency)}
                         </span>
 
                         {!isViewOnly && (
@@ -211,7 +220,7 @@ export function InspectorPane() {
                             {isYouDebtor && (
                               <button
                                 type="button"
-                                onClick={() => handlePayDebt(item.creditor, item.amount)}
+                                onClick={() => handlePayDebt(item.creditor, item.amount, item.currencyCode)}
                                 className="px-2.5 py-1 rounded-full bg-[#059669] hover:bg-[#047857] text-white text-[11px] font-semibold transition-all shadow-2xs active:scale-95"
                               >
                                 Settle
@@ -220,7 +229,7 @@ export function InspectorPane() {
                             {isYouCreditor && (
                               <button
                                 type="button"
-                                onClick={() => handleRemindDebt(item.debtor, item.amount)}
+                                onClick={() => handleRemindDebt(item.debtor, item.amount, item.currencyCode)}
                                 className="px-2.5 py-1 rounded-full bg-white dark:bg-[#1E293B] border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-semibold transition-all"
                               >
                                 Remind
@@ -242,7 +251,12 @@ export function InspectorPane() {
             </span>
             <div className="space-y-1.5">
               {activeGroup.members.map((member) => {
-                const balance = memberBalances[member.name]?.netBalance || 0;
+                const memberNetMap = getMemberNetBalancesByCurrency(
+                  balancesByCurrency,
+                  activeGroup,
+                  userProfile,
+                  member.name
+                );
                 return (
                   <div
                     key={member.id}
@@ -259,20 +273,13 @@ export function InspectorPane() {
                       </span>
                     </div>
 
-                    <span
-                      className={`text-xs font-bold tabular-nums shrink-0 ${
-                        balance > 0
-                          ? 'text-[#059669] dark:text-[#34D399]'
-                          : balance < 0
-                          ? 'text-[#E11D48] dark:text-[#FB7185]'
-                          : 'text-slate-400 dark:text-slate-500'
-                      }`}
-                    >
-                      {balance > 0
-                        ? `+${formatCurrency(balance, activeCurrency)}`
-                        : balance < 0
-                        ? `-${formatCurrency(Math.abs(balance), activeCurrency)}`
-                        : 'Settled'}
+                    <span className="text-xs font-bold tabular-nums shrink-0 text-right text-slate-400 dark:text-slate-500">
+                      <MultiCurrencyAmount
+                        balances={memberNetMap}
+                        signed={true}
+                        emptyText="Settled"
+                        colorMode="sign"
+                      />
                     </span>
                   </div>
                 );
@@ -312,9 +319,18 @@ export function InspectorPane() {
                   />
                 ))}
               </svg>
-              <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-                <span className="text-base font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
-                  {formatCurrency(totalGroupSpending, activeCurrency)}
+              <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-3">
+                <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100 tabular-nums leading-tight">
+                  {getNonZeroCurrencyEntries(totalsByCurrency).length <= 1 ? (
+                    <MultiCurrencyAmount
+                      balances={totalsByCurrency}
+                      signed={false}
+                      emptyText={formatAmountWithCode(0, activeCurrency)}
+                      colorMode="inherit"
+                    />
+                  ) : (
+                    `${getNonZeroCurrencyEntries(totalsByCurrency).length} currencies`
+                  )}
                 </span>
                 <span className="text-[10px] text-slate-400 dark:text-slate-500 font-medium">Total Spent</span>
               </div>
@@ -322,7 +338,15 @@ export function InspectorPane() {
 
             <div className="mt-3 text-center">
               <span className="text-xs text-slate-500 dark:text-slate-400">
-                Average per person: <strong className="text-slate-800 dark:text-slate-200">{formatCurrency(averagePerPerson, activeCurrency)}</strong>
+                Average per person:{' '}
+                <strong className="text-slate-800 dark:text-slate-200">
+                  <MultiCurrencyAmount
+                    balances={averageByCurrency}
+                    signed={false}
+                    emptyText={formatAmountWithCode(0, activeCurrency)}
+                    colorMode="inherit"
+                  />
+                </strong>
               </span>
             </div>
           </div>
@@ -347,7 +371,7 @@ export function InspectorPane() {
                   <div className="flex items-center gap-2 tabular-nums">
                     <span className="text-slate-500 dark:text-slate-400">{item.percentage}%</span>
                     <span className="font-bold text-slate-900 dark:text-slate-100">
-                      {formatCurrency(item.total, activeCurrency)}
+                      {formatAmountWithCode(item.total, activeCurrency)}
                     </span>
                   </div>
                 </div>
@@ -392,17 +416,19 @@ export function InspectorPane() {
                 </h4>
               </div>
               <span className="text-xs font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
-                {formatCurrency(selectedExpense.amount, selectedExpense.currencyCode || activeCurrency)}
+                {formatAmountWithCode(selectedExpense.amount, selectedExpense.currencyCode || activeCurrency)}
               </span>
             </div>
 
             <div className="text-[11px] text-slate-500 dark:text-slate-400 space-y-1 pt-1 border-t border-slate-200/60 dark:border-slate-800">
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span>Paid by:</span>
-                <span className="font-semibold text-slate-800 dark:text-slate-200">
-                  {isSelf(selectedExpense.paidByName) && !selectedExpense.paidByName.includes('(You)')
-                    ? `${selectedExpense.paidByName} (You)`
-                    : selectedExpense.paidByName}
+                <span className="font-semibold text-slate-800 dark:text-slate-200 text-right">
+                  {getExpensePayers(selectedExpense).length > 1
+                    ? getExpensePayers(selectedExpense)
+                        .map((p) => `${isSelf(p.memberName) ? 'You' : p.memberName} (${formatAmountWithCode(p.paidAmount, selectedExpense.currencyCode || activeCurrency)})`)
+                        .join(', ')
+                    : getExpensePayerSummary(selectedExpense, isSelf)}
                 </span>
               </div>
               <div className="flex justify-between">

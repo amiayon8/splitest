@@ -2,8 +2,14 @@
 
 import React, { useMemo } from 'react';
 import { useSplitest } from '@/lib/store';
-import { formatCurrency } from '@/lib/currency';
-import { getCurrentUserMemberName, isMemberCurrentUser } from '@/lib/split-calculator';
+import { formatAmountWithCode, formatMultiCurrencyBalances } from '@/lib/currency';
+import {
+  isMemberCurrentUser,
+  calculateTotalsByCurrency,
+  getExpensePayerSummary,
+  getExpenseUserNet,
+  getExpensePayers,
+} from '@/lib/split-calculator';
 import { LocalTime, formatMonthYear } from '@/lib/timezone';
 import { Expense } from '@/types';
 import {
@@ -36,7 +42,6 @@ export function AllExpensesView() {
     userProfile,
   } = useSplitest();
 
-  const currentMemberName = getCurrentUserMemberName(activeGroup, userProfile);
   const isSelf = (name: string) => isMemberCurrentUser(name, activeGroup, userProfile);
 
   const filteredExpenses = useMemo(() => {
@@ -56,7 +61,7 @@ export function AllExpensesView() {
       if (selectedCategory === 'mine') {
         list = list.filter(
           (exp) =>
-            isSelf(exp.paidByName) ||
+            getExpensePayers(exp).some((p) => isSelf(p.memberName)) ||
             exp.splits.some((s) => isSelf(s.memberName) && s.shareAmount > 0)
         );
       } else {
@@ -73,7 +78,7 @@ export function AllExpensesView() {
     }
 
     return list;
-  }, [expenses, searchQuery, selectedCategory, sortOrder, currentMemberName, userProfile]);
+  }, [expenses, searchQuery, selectedCategory, sortOrder]);
 
   const groupedByMonth = useMemo(() => {
     const groupsMap: Record<string, Expense[]> = {};
@@ -87,9 +92,9 @@ export function AllExpensesView() {
     return groupsMap;
   }, [filteredExpenses]);
 
-  const totalFilteredAmount = useMemo(() => {
-    return filteredExpenses.reduce((sum, e) => sum + e.amount, 0);
-  }, [filteredExpenses]);
+  const totalsByCurrency = useMemo(() => {
+    return calculateTotalsByCurrency(filteredExpenses, activeCurrency);
+  }, [filteredExpenses, activeCurrency]);
 
   const getCategoryIcon = (category: Expense['category']) => {
     switch (category) {
@@ -116,7 +121,7 @@ export function AllExpensesView() {
             Activity & Expenses
           </h1>
           <span className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {activeGroup.name} • {filteredExpenses.length} transactions ({formatCurrency(totalFilteredAmount, activeCurrency)})
+            {activeGroup.name} • {filteredExpenses.length} transactions ({formatMultiCurrencyBalances(totalsByCurrency, { signed: false, emptyText: formatAmountWithCode(0, activeCurrency) })})
           </span>
         </div>
 
@@ -205,8 +210,9 @@ export function AllExpensesView() {
               <div className="bg-white dark:bg-[#1E293B] rounded-3xl border border-slate-200/80 dark:border-slate-800 overflow-hidden divide-y divide-slate-100 dark:divide-slate-800 shadow-2xs">
                 {monthExpenses.map((expense) => {
                   const IconComponent = getCategoryIcon(expense.category);
-                  const isPayerYou = isSelf(expense.paidByName);
-                  const yourSplit = expense.splits.find((s) => isSelf(s.memberName));
+                  const expCurrency = expense.currencyCode || activeCurrency;
+                  const payerSummary = getExpensePayerSummary(expense, isSelf);
+                  const { userPaid, userNet } = getExpenseUserNet(expense, isSelf);
 
                   return (
                     <div
@@ -228,8 +234,10 @@ export function AllExpensesView() {
                             )}
                           </div>
                           <span className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 block">
-                            {isPayerYou ? 'You paid' : `${expense.paidByName} paid`}{' '}
-                            <strong className="text-slate-700 dark:text-slate-200">{formatCurrency(expense.amount, expense.currencyCode || activeCurrency)}</strong>
+                            {payerSummary} paid{' '}
+                            <strong className="text-slate-700 dark:text-slate-200">
+                              {formatAmountWithCode(expense.amount, expCurrency)}
+                            </strong>
                             {' • '}
                             <LocalTime isoString={expense.date} format="short" />
                           </span>
@@ -237,20 +245,22 @@ export function AllExpensesView() {
                       </div>
 
                       <div className="text-right shrink-0">
-                        {isPayerYou ? (
+                        {userNet > 0.009 ? (
                           <div>
                             <span className="text-[11px] font-semibold text-[#059669] dark:text-[#34D399] block">you lent</span>
                             <span className="text-sm font-bold text-[#059669] dark:text-[#34D399] tabular-nums">
-                              +{formatCurrency(expense.amount - (yourSplit?.shareAmount || 0), activeCurrency)}
+                              {formatAmountWithCode(userNet, expCurrency, { signed: true })}
                             </span>
                           </div>
-                        ) : yourSplit && yourSplit.shareAmount > 0 ? (
+                        ) : userNet < -0.009 ? (
                           <div>
                             <span className="text-[11px] font-semibold text-[#E11D48] dark:text-[#FB7185] block">you borrowed</span>
                             <span className="text-sm font-bold text-[#E11D48] dark:text-[#FB7185] tabular-nums">
-                              -{formatCurrency(yourSplit.shareAmount, activeCurrency)}
+                              {formatAmountWithCode(userNet, expCurrency, { signed: true })}
                             </span>
                           </div>
+                        ) : userPaid > 0 ? (
+                          <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">settled</span>
                         ) : (
                           <span className="text-xs text-slate-400 dark:text-slate-500 font-medium">not involved</span>
                         )}

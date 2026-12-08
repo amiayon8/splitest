@@ -3,7 +3,7 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { useSplitest } from '@/lib/store';
 import { Expense } from '@/types';
-import { getCurrencyInfo } from '@/lib/currency';
+import { getCurrencyInfo, SUPPORTED_CURRENCIES, formatAmountWithCode } from '@/lib/currency';
 import { getCurrentUserMemberName, isMemberCurrentUser } from '@/lib/split-calculator';
 import {
   X,
@@ -47,8 +47,11 @@ export function EditExpenseModal() {
 
   const [description, setDescription] = useState('');
   const [amountInput, setAmountInput] = useState('');
+  const [selectedCurrency, setSelectedCurrency] = useState(activeGroup.defaultCurrency || 'USD');
   const [category, setCategory] = useState<Expense['category']>('dining');
   const [paidBy, setPaidBy] = useState(currentUserName);
+  const [isMultiPayer, setIsMultiPayer] = useState(false);
+  const [paidAmounts, setPaidAmounts] = useState<Record<string, string>>({});
   const [splitMethod, setSplitMethod] = useState<Expense['splitMethod']>('equal');
   const [hasReceipt, setHasReceipt] = useState(false);
   const [selectedMembers, setSelectedMembers] = useState<string[]>([]);
@@ -66,8 +69,21 @@ export function EditExpenseModal() {
 
     setDescription(editingExpense.description || '');
     setAmountInput(editingExpense.amount ? editingExpense.amount.toString() : '');
+    setSelectedCurrency(editingExpense.currencyCode || activeGroup.defaultCurrency || 'USD');
     setCategory(editingExpense.category || 'general');
     setPaidBy(resolvedPayer);
+    const existingPayers = editingExpense.payers || [];
+    if (existingPayers.length > 1) {
+      setIsMultiPayer(true);
+      const payerMap: Record<string, string> = {};
+      for (const p of existingPayers) {
+        payerMap[p.memberName] = p.paidAmount.toString();
+      }
+      setPaidAmounts(payerMap);
+    } else {
+      setIsMultiPayer(false);
+      setPaidAmounts({});
+    }
     setSplitMethod(editingExpense.splitMethod || 'equal');
     setHasReceipt(!!editingExpense.hasReceipt);
 
@@ -97,13 +113,25 @@ export function EditExpenseModal() {
     setShares(sharesMap);
   }, [editingExpense, activeGroup]);
 
-  const groupBaseCurrency = activeGroup.defaultCurrency || editingExpense?.currencyCode || 'USD';
+  const groupBaseCurrency = selectedCurrency || editingExpense?.currencyCode || activeGroup.defaultCurrency || 'USD';
   const groupCurrencyInfo = useMemo(() => getCurrencyInfo(groupBaseCurrency), [groupBaseCurrency]);
 
   const parsedTotalAmount = useMemo(() => {
     const parsed = parseFloat(amountInput);
     return isNaN(parsed) || parsed < 0 ? 0 : parsed;
   }, [amountInput]);
+
+  const totalPaidByMembers = useMemo(() => {
+    if (!isMultiPayer) return parsedTotalAmount;
+    return activeGroup.members.reduce(
+      (sum, m) => sum + (parseFloat(paidAmounts[m.name] || '0') || 0),
+      0
+    );
+  }, [isMultiPayer, parsedTotalAmount, activeGroup.members, paidAmounts]);
+
+  const paidRemaining = useMemo(() => {
+    return Math.round((parsedTotalAmount - totalPaidByMembers) * 100) / 100;
+  }, [parsedTotalAmount, totalPaidByMembers]);
 
   const activeMembersList = useMemo(() => {
     const groupMemberNames = activeGroup.members.map((m) => m.name);
@@ -198,6 +226,10 @@ export function EditExpenseModal() {
     if (parsedTotalAmount <= 0) return false;
     if (effectiveSelectedMembers.length === 0) return false;
 
+    if (isMultiPayer && Math.abs(paidRemaining) >= 0.02) {
+      return false;
+    }
+
     if (splitMethod === 'exact') {
       return Math.abs(remainingBalance) < 0.02;
     }
@@ -206,7 +238,7 @@ export function EditExpenseModal() {
       return Math.abs(sumPct - 100) < 0.1;
     }
     return true;
-  }, [description, parsedTotalAmount, effectiveSelectedMembers, splitMethod, remainingBalance, percentages]);
+  }, [description, parsedTotalAmount, effectiveSelectedMembers, isMultiPayer, paidRemaining, splitMethod, remainingBalance, percentages]);
 
   if (!editingExpense) return null;
 
@@ -224,11 +256,27 @@ export function EditExpenseModal() {
     e.preventDefault();
     if (!isFormValid || !editingExpense) return;
 
+    const payersList = isMultiPayer
+      ? activeGroup.members
+          .map((m) => ({
+            memberName: m.name,
+            paidAmount: Math.round((parseFloat(paidAmounts[m.name] || '0') || 0) * 100) / 100,
+          }))
+          .filter((p) => p.paidAmount > 0)
+      : [{ memberName: paidBy, paidAmount: parsedTotalAmount }];
+
+    const primaryPaidByName =
+      payersList.length > 1
+        ? payersList.map((p) => p.memberName).join(', ')
+        : payersList[0]?.memberName || paidBy;
+
     await updateExpense(editingExpense.id, {
       description: description.trim(),
       amount: parsedTotalAmount,
+      currencyCode: groupBaseCurrency,
       category,
-      paidByName: paidBy,
+      paidByName: primaryPaidByName,
+      payers: payersList,
       splitMethod,
       hasReceipt,
       splits: computedSplits,
@@ -273,46 +321,81 @@ export function EditExpenseModal() {
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-              Amount ({groupBaseCurrency})
+              Amount & Currency
             </label>
-            <div className="relative flex items-center">
-              <span className="absolute left-4 text-sm font-bold text-slate-400 dark:text-slate-500 pointer-events-none select-none">
-                {groupCurrencyInfo.symbol}
-              </span>
-              <input
-                type="number"
-                step="0.01"
-                min="0.01"
-                value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
-                placeholder="0.00"
-                required
-                className="w-full h-12 pl-9 pr-16 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-base font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981] tabular-nums"
-              />
-              <span className="absolute right-4 text-xs font-bold text-slate-500 dark:text-slate-400 pointer-events-none select-none uppercase">
-                {groupBaseCurrency}
-              </span>
+            <div className="flex items-center gap-2">
+              <div className="relative flex items-center flex-1">
+                <span className="absolute left-4 text-sm font-bold text-slate-400 dark:text-slate-500 pointer-events-none select-none">
+                  {groupCurrencyInfo.symbol}
+                </span>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  value={amountInput}
+                  onChange={(e) => setAmountInput(e.target.value)}
+                  placeholder="0.00"
+                  required
+                  className="w-full h-12 pl-10 pr-4 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-base font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981] tabular-nums"
+                />
+              </div>
+              <select
+                value={groupBaseCurrency}
+                onChange={(e) => setSelectedCurrency(e.target.value)}
+                aria-label="Select expense currency"
+                className="h-12 px-3 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981]"
+              >
+                {SUPPORTED_CURRENCIES.map((c) => (
+                  <option key={c.code} value={c.code} className="dark:bg-[#1E293B] dark:text-slate-200">
+                    {c.code} ({c.symbol})
+                  </option>
+                ))}
+              </select>
             </div>
           </div>
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">Paid by</label>
-              <select
-                value={paidBy}
-                onChange={(e) => setPaidBy(e.target.value)}
-                aria-label="Select who paid for the expense"
-                className="w-full h-11 px-3 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981]"
-              >
-                {activeGroup.members.map((m) => {
-                  const isSelf = isMemberCurrentUser(m.name, activeGroup, userProfile);
-                  return (
-                    <option key={m.id} value={m.name} className="dark:bg-[#1E293B] dark:text-slate-200">
-                      {m.name}{isSelf && m.name !== 'You' ? ' (You)' : ''}
-                    </option>
-                  );
-                })}
-              </select>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">Paid by</label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !isMultiPayer;
+                    setIsMultiPayer(next);
+                    if (next && Object.keys(paidAmounts).length === 0 && parsedTotalAmount > 0) {
+                      setPaidAmounts({ [paidBy]: parsedTotalAmount.toString() });
+                    }
+                  }}
+                  className="text-[11px] font-semibold text-[#059669] dark:text-[#34D399] hover:underline"
+                >
+                  {isMultiPayer ? 'Single payer' : 'Multiple people'}
+                </button>
+              </div>
+              {!isMultiPayer ? (
+                <select
+                  value={paidBy}
+                  onChange={(e) => setPaidBy(e.target.value)}
+                  aria-label="Select who paid for the expense"
+                  className="w-full h-11 px-3 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981]"
+                >
+                  {activeGroup.members.map((m) => {
+                    const isSelf = isMemberCurrentUser(m.name, activeGroup, userProfile);
+                    return (
+                      <option key={m.id} value={m.name} className="dark:bg-[#1E293B] dark:text-slate-200">
+                        {m.name}{isSelf && m.name !== 'You' ? ' (You)' : ''}
+                      </option>
+                    );
+                  })}
+                </select>
+              ) : (
+                <div className="h-11 px-3 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B] border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">Multiple payers</span>
+                  <span className={`font-bold tabular-nums ${Math.abs(paidRemaining) < 0.02 ? 'text-[#059669] dark:text-[#34D399]' : 'text-[#E11D48] dark:text-[#FB7185]'}`}>
+                    {Math.abs(paidRemaining) < 0.02 ? 'Matched' : `${paidRemaining > 0 ? '+' : ''}${paidRemaining} left`}
+                  </span>
+                </div>
+              )}
             </div>
 
             <div>
@@ -331,6 +414,51 @@ export function EditExpenseModal() {
               </select>
             </div>
           </div>
+
+          {isMultiPayer && (
+            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] dark:bg-[#1E293B]/70 border border-slate-200/80 dark:border-slate-700/80 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Paid amount per person ({groupBaseCurrency})
+                </span>
+                {totalPaidByMembers > 0 && Math.abs(paidRemaining) >= 0.02 && (
+                  <button
+                    type="button"
+                    onClick={() => setAmountInput((Math.round(totalPaidByMembers * 100) / 100).toString())}
+                    className="text-[11px] font-semibold text-[#059669] dark:text-[#34D399] hover:underline"
+                  >
+                    Set total to {formatAmountWithCode(totalPaidByMembers, groupBaseCurrency)}
+                  </button>
+                )}
+              </div>
+              <div className="space-y-2 max-h-36 overflow-y-auto thin-scrollbar pr-1">
+                {activeGroup.members.map((member) => {
+                  const isSelf = isMemberCurrentUser(member.name, activeGroup, userProfile);
+                  return (
+                    <div key={member.id} className="flex items-center justify-between gap-3">
+                      <span className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
+                        {member.name}{isSelf && member.name !== 'You' ? ' (You)' : ''}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs text-slate-400 dark:text-slate-500">{groupCurrencyInfo.symbol}</span>
+                        <input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          placeholder="0.00"
+                          value={paidAmounts[member.name] || ''}
+                          onChange={(e) =>
+                            setPaidAmounts({ ...paidAmounts, [member.name]: e.target.value })
+                          }
+                          className="w-24 h-8 px-2 text-xs rounded-xl bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-slate-700 text-right tabular-nums text-slate-900 dark:text-slate-100 focus:outline-none focus:border-[#059669] dark:focus:border-[#10B981]"
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           <div>
             <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">Split method</label>

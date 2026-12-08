@@ -2,13 +2,13 @@
 
 import React, { useMemo } from 'react';
 import { useSplitest } from '@/lib/store';
-import { formatCurrency } from '@/lib/currency';
+import { formatAmountWithCode, getNonZeroCurrencyEntries } from '@/lib/currency';
+import { MultiCurrencyAmount } from '@/components/MultiCurrencyAmount';
 import {
-  calculateMemberBalances,
-  calculateSimplifiedDebts,
-  calculateDirectDebts,
+  calculateSimplifiedDebtsByCurrency,
+  calculateDirectDebtsByCurrency,
+  calculateTotalsByCurrency,
   calculateCategoryBreakdown,
-  getCurrentUserMemberName,
   isMemberCurrentUser,
 } from '@/lib/split-calculator';
 import {
@@ -31,34 +31,33 @@ export function AnalyticsView() {
     userProfile,
   } = useSplitest();
 
-  const currentMemberName = getCurrentUserMemberName(activeGroup, userProfile);
   const isSelf = (name: string) => isMemberCurrentUser(name, activeGroup, userProfile);
 
   const memberNames = useMemo(() => activeGroup.members.map((m) => m.name), [activeGroup]);
 
-  const memberBalances = useMemo(() => {
-    return calculateMemberBalances(memberNames, expenses, settlements);
-  }, [memberNames, expenses, settlements]);
-
   const debts = useMemo(() => {
     if (simplifyDebts) {
-      return calculateSimplifiedDebts(memberBalances);
+      return calculateSimplifiedDebtsByCurrency(memberNames, expenses, settlements, activeCurrency);
     }
-    return calculateDirectDebts(expenses, settlements);
-  }, [simplifyDebts, memberBalances, expenses, settlements]);
+    return calculateDirectDebtsByCurrency(expenses, settlements, activeCurrency);
+  }, [simplifyDebts, memberNames, expenses, settlements, activeCurrency]);
 
   const categoryBreakdown = useMemo(() => {
     return calculateCategoryBreakdown(expenses);
   }, [expenses]);
 
-  const totalGroupSpending = useMemo(() => {
-    return expenses.reduce((sum, e) => sum + e.amount, 0);
-  }, [expenses]);
+  const totalsByCurrency = useMemo(() => {
+    return calculateTotalsByCurrency(expenses, activeCurrency);
+  }, [expenses, activeCurrency]);
 
-  const averagePerPerson = useMemo(() => {
-    if (activeGroup.members.length === 0) return 0;
-    return totalGroupSpending / activeGroup.members.length;
-  }, [totalGroupSpending, activeGroup.members]);
+  const averageByCurrency = useMemo(() => {
+    const count = activeGroup.members.length || 1;
+    const avg: Record<string, number> = {};
+    for (const [code, total] of Object.entries(totalsByCurrency)) {
+      avg[code] = Math.round((total / count) * 100) / 100;
+    }
+    return avg;
+  }, [totalsByCurrency, activeGroup.members.length]);
 
   const circumference = 2 * Math.PI * 38;
 
@@ -76,12 +75,12 @@ export function AnalyticsView() {
     });
   }, [categoryBreakdown, circumference]);
 
-  const handleRemind = (debtor: string, amount: number) => {
-    showToast(`Payment reminder sent to ${debtor} for $${amount.toFixed(2)}`);
+  const handleRemind = (debtor: string, amount: number, currencyCode?: string) => {
+    showToast(`Payment reminder sent to ${debtor} for ${formatAmountWithCode(amount, currencyCode || activeCurrency)}`);
   };
 
-  const handlePay = (creditor: string, amount: number) => {
-    setSettlePrefill({ recipient: creditor, amount });
+  const handlePay = (creditor: string, amount: number, currencyCode?: string) => {
+    setSettlePrefill({ recipient: creditor, amount, currencyCode: currencyCode || activeCurrency });
     setIsSettleModalOpen(true);
   };
 
@@ -116,11 +115,23 @@ export function AnalyticsView() {
             <span className="text-xs uppercase font-bold text-slate-400 dark:text-slate-500 tracking-wider">
               Total Group Outlay
             </span>
-            <div className="text-3xl sm:text-4xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight mt-1 tabular-nums">
-              {formatCurrency(totalGroupSpending, activeCurrency)}
+            <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-slate-100 tracking-tight mt-1 tabular-nums">
+              <MultiCurrencyAmount
+                balances={totalsByCurrency}
+                signed={false}
+                emptyText={formatAmountWithCode(0, activeCurrency)}
+                colorMode="inherit"
+              />
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              Average {formatCurrency(averagePerPerson, activeCurrency)} per person across {activeGroup.members.length} members
+              Average{' '}
+              <MultiCurrencyAmount
+                balances={averageByCurrency}
+                signed={false}
+                emptyText={formatAmountWithCode(0, activeCurrency)}
+                colorMode="inherit"
+              />{' '}
+              per person across {activeGroup.members.length} members
             </p>
           </div>
 
@@ -163,10 +174,19 @@ export function AnalyticsView() {
               ))}
             </svg>
 
-            <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none text-center">
+            <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none text-center px-3">
               <span className="text-[10px] text-slate-400 dark:text-slate-500 font-medium">Total</span>
-              <span className="text-sm font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                {formatCurrency(totalGroupSpending, activeCurrency)}
+              <span className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums leading-tight">
+                {getNonZeroCurrencyEntries(totalsByCurrency).length <= 1 ? (
+                  <MultiCurrencyAmount
+                    balances={totalsByCurrency}
+                    signed={false}
+                    emptyText={formatAmountWithCode(0, activeCurrency)}
+                    colorMode="inherit"
+                  />
+                ) : (
+                  `${getNonZeroCurrencyEntries(totalsByCurrency).length} currencies`
+                )}
               </span>
             </div>
           </div>
@@ -240,7 +260,7 @@ export function AnalyticsView() {
 
                   <div className="flex items-center gap-3 shrink-0">
                     <span className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                      {formatCurrency(item.amount, activeCurrency)}
+                      {formatAmountWithCode(item.amount, item.currencyCode || activeCurrency)}
                     </span>
 
                     {!isViewOnly && (
@@ -248,7 +268,7 @@ export function AnalyticsView() {
                         {isYouDebtor && (
                           <button
                             type="button"
-                            onClick={() => handlePay(item.creditor, item.amount)}
+                            onClick={() => handlePay(item.creditor, item.amount, item.currencyCode)}
                             className="px-3 py-1 rounded-full bg-[#059669] hover:bg-[#047857] text-white text-xs font-semibold transition-all shadow-2xs active:scale-95"
                           >
                             Pay
@@ -257,7 +277,7 @@ export function AnalyticsView() {
                         {isYouCreditor && (
                           <button
                             type="button"
-                            onClick={() => handleRemind(item.debtor, item.amount)}
+                            onClick={() => handleRemind(item.debtor, item.amount, item.currencyCode)}
                             className="px-3 py-1 rounded-full bg-white dark:bg-[#1E293B] border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold transition-all"
                           >
                             Remind

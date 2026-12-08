@@ -2,8 +2,13 @@
 
 import React, { useState } from "react";
 import { useSplitest } from "@/lib/store";
-import { formatCurrency } from "@/lib/currency";
-import { getCurrentUserMemberName, isMemberCurrentUser } from "@/lib/split-calculator";
+import { formatAmountWithCode } from "@/lib/currency";
+import {
+  getCurrentUserMemberName,
+  isMemberCurrentUser,
+  getExpensePayers,
+  getExpenseUserNet,
+} from "@/lib/split-calculator";
 import { LocalTime } from "@/lib/timezone";
 import { Expense } from "@/types";
 import {
@@ -55,10 +60,9 @@ export function TransactionReceiptModal() {
   const currentMemberName = getCurrentUserMemberName(expenseGroup, userProfile);
   const isSelf = (name: string) => isMemberCurrentUser(name, expenseGroup, userProfile);
 
-  const youPaid = isSelf(selectedExpense.paidByName);
-  const yourSplit = selectedExpense.splits.find((s) => isSelf(s.memberName));
-  const yourShare = yourSplit ? yourSplit.shareAmount : 0;
-  const yourNet = youPaid ? selectedExpense.amount - yourShare : -yourShare;
+  const expCurrency = selectedExpense.currencyCode || activeCurrency;
+  const payers = getExpensePayers(selectedExpense);
+  const { userShare: yourShare, userNet: yourNet } = getExpenseUserNet(selectedExpense, isSelf);
 
   const handleAddComment = async () => {
     if (!commentText.trim()) return;
@@ -119,28 +123,35 @@ export function TransactionReceiptModal() {
           <div className="flex justify-between items-baseline">
             <span className="text-xs text-slate-500 dark:text-slate-400">Total amount</span>
             <span className="text-2xl font-extrabold text-slate-900 dark:text-slate-100 tabular-nums">
-              {formatCurrency(
-                selectedExpense.amount,
-                selectedExpense.currencyCode || activeCurrency,
-              )}
+              {formatAmountWithCode(selectedExpense.amount, expCurrency)}
             </span>
           </div>
 
           <div className="h-px bg-slate-200/70 dark:bg-slate-700/60" />
 
-          <div className="flex justify-between text-xs">
-            <span className="text-slate-500 dark:text-slate-400">Paid by</span>
-            <span className="font-semibold text-slate-800 dark:text-slate-200">
-              {isSelf(selectedExpense.paidByName) && !selectedExpense.paidByName.includes("(You)")
-                ? `${selectedExpense.paidByName} (You)`
-                : selectedExpense.paidByName}
-            </span>
+          <div className="flex justify-between gap-2 text-xs">
+            <span className="text-slate-500 dark:text-slate-400 shrink-0">Paid by</span>
+            <div className="font-semibold text-slate-800 dark:text-slate-200 text-right">
+              {payers.length > 1 ? (
+                <div className="space-y-0.5">
+                  {payers.map((p, idx) => (
+                    <div key={`${p.memberName}-${idx}`} className="tabular-nums">
+                      {isSelf(p.memberName) ? "You" : p.memberName} ({formatAmountWithCode(p.paidAmount, expCurrency)})
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <span>
+                  {isSelf(payers[0].memberName) ? `${payers[0].memberName} (You)` : payers[0].memberName}
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="flex justify-between text-xs">
             <span className="text-slate-500 dark:text-slate-400">Your share</span>
             <span className="font-semibold text-slate-800 dark:text-slate-200 tabular-nums">
-              {formatCurrency(yourShare, activeCurrency)}
+              {formatAmountWithCode(yourShare, expCurrency)}
             </span>
           </div>
 
@@ -150,18 +161,16 @@ export function TransactionReceiptModal() {
             <span className="text-slate-800 dark:text-slate-200">Your net balance</span>
             <span
               className={`tabular-nums text-sm ${
-                yourNet > 0
+                yourNet > 0.009
                   ? "text-[#059669] dark:text-[#34D399]"
-                  : yourNet < 0
+                  : yourNet < -0.009
                     ? "text-[#E11D48] dark:text-[#FB7185]"
                     : "text-slate-600 dark:text-slate-400"
               }`}
             >
-              {yourNet > 0
-                ? `+${formatCurrency(yourNet, activeCurrency)}`
-                : yourNet < 0
-                  ? `-${formatCurrency(Math.abs(yourNet), activeCurrency)}`
-                  : "Settled"}
+              {Math.abs(yourNet) >= 0.01
+                ? formatAmountWithCode(yourNet, expCurrency, { signed: true })
+                : "Settled"}
             </span>
           </div>
         </div>
@@ -182,7 +191,7 @@ export function TransactionReceiptModal() {
                     : s.memberName}
                 </span>
                 <span className="font-bold text-slate-900 dark:text-slate-100 tabular-nums">
-                  {formatCurrency(s.shareAmount, activeCurrency)}
+                  {formatAmountWithCode(s.shareAmount, expCurrency)}
                 </span>
               </div>
             ))}
